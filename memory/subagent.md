@@ -17,9 +17,14 @@
 - [[可选fork]]：将变量history(str)写入task目录下`_history.json`继承对话上下文
 - [[可选监察者]]：主agent空闲时读output观察进度，必要时干预文件纠偏。加`--verbose`可审查原始数据
 
+## Hub：向已有 agent 投递消息
+通过 Hub 向已有 agent 投递消息：查 GA 代码根 `frontends/hub.py`，页面入口及投递接口均在其中。
+
 ## 共通规则
 - 所有agent的cwd=temp，方便文件共享
 - input：目标+约束即可，subagent同等智能。**禁写步骤/过度描述**，大量数据给路径
+- **模型继承规则**：子Agent默认使用启动它的主Agent当前模型；启动命令必须显式传递主Agent的`llm_no`（不得依赖CLI默认值`0`）。只有用户明确指定子Agent模型，或主Agent基于任务需求主动调配时，才使用不同的`llm_no`。
+- **故障隔离**：不得把DeepSeek设为无条件优先级。某模型不可用、403或无响应时，应记录该节点失败并切换到主Agent模型重试；不要静默改用未知默认模型。
 
 ## 场景1：测试模式 - 行为验证
 **用途**：观察agent真实行为，修正RULES/L2/L3/SOP

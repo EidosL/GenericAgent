@@ -3,11 +3,46 @@ from dataclasses import dataclass
 from typing import Any, Optional
 try: from plugins.hooks import trigger as _hook
 except ImportError: _hook = lambda *a, **k: None
+# [LOCAL PATCH loop-bailout] Tools that cannot corrupt the workspace. A failure
+# there must not cancel sibling probes; anything else (unknown names included)
+# is treated as mutating.
+READ_ONLY_TOOLS = frozenset({'file_read', 'web_scan', 'update_working_checkpoint'})
+_ERROR_PREFIXES = ('Error:', '[Error]', '[ERROR]')
+
+def is_read_only_tool(name):
+    return name in READ_ONLY_TOOLS
+
+def looks_like_error(data):
+    '''Single place where a tool payload is classified as failed.'''
+    if isinstance(data, dict):
+        if str(data.get('status', '')).lower() == 'error': return True
+        code = data.get('exit_code')
+        return isinstance(code, int) and code != 0
+    if isinstance(data, str): return data.startswith(_ERROR_PREFIXES)
+    if isinstance(data, (list, tuple)): return any(x == 'err' for x in data)
+    return False
+
 @dataclass
 class StepOutcome:
     data: Any
     next_prompt: Optional[str] = None
     should_exit: bool = False
+    is_error: Optional[bool] = None   # None = derive from data at construction
+
+    def __post_init__(self):
+        if self.is_error is None: self.is_error = looks_like_error(self.data)
+
+def _skip_entry(halt, tool_name, tid):
+    '''[LOCAL PATCH loop-bailout] Protocol stub for a call cancelled by an earlier failure in this turn.'''
+    if not halt: return None
+    if halt[0] != 'all' and is_read_only_tool(tool_name): return None
+    return {'tool_use_id': tid, 'content': f"[Skipped] Not executed: `{halt[1]}` failed earlier in this turn. Re-plan; do not assume this step ran."}
+
+def _halt_after(outcome, tool_name):
+    '''[LOCAL PATCH loop-bailout] A failed call narrows the rest of the turn: everything, or side effects only.'''
+    if not outcome.is_error: return None
+    return ('all' if not is_read_only_tool(tool_name) else 'mutating', tool_name)
+
 def try_call_generator(func, *args, **kwargs):
     ret = func(*args, **kwargs)
     if hasattr(ret, '__iter__') and not isinstance(ret, (str, bytes, dict, list)): ret = yield from ret
@@ -16,6 +51,7 @@ def try_call_generator(func, *args, **kwargs):
 class BaseHandler:
     def turn_end_callback(self, response, tool_calls, tool_results, turn, next_prompt, exit_reason): return next_prompt
     def dispatch(self, tool_name, args, response, index=0, tool_num=1):
+        if tool_name in ('Bash', 'PowerShell'): tool_name, args = 'code_run', {**args, 'type': tool_name.lower(), 'script': args.get('command') or args.get('cmd') or args.get('script') or ''}
         method_name = f"do_{tool_name}"
         if hasattr(self, method_name):
             args['_index'] = index; args['_tool_num'] = tool_num
@@ -71,8 +107,13 @@ def agent_runner_loop(client, system_prompt, user_input, handler, tools_schema,
                           for tc in response.tool_calls]
        
         tool_results = []; next_prompts = set(); exit_reason = {}
+        halt = None   # [LOCAL PATCH loop-bailout] (scope, culprit): 'all' stops this turn, 'mutating' stops side effects only
         for ii, tc in enumerate(tool_calls):
             tool_name, args, tid = tc['tool_name'], tc['args'], tc.get('id', '')
+            skip = _skip_entry(halt, tool_name, tid)
+            if skip:
+                if verbose: yield f"⏭️ Skipped `{tool_name}` — `{halt[1]}` failed earlier in this turn.\n"
+                tool_results.append(skip); continue
             if tool_name == 'no_tool': pass
             else: 
                 if verbose: yield f"🛠️ Tool: `{tool_name}`  📥 args:\n````text\n{get_pretty_json(args)}\n````\n"
@@ -85,7 +126,8 @@ def agent_runner_loop(client, system_prompt, user_input, handler, tools_schema,
                 outcome = (yield from gen) if verbose else exhaust(gen)
                 if verbose: yield '`````\n'
             except StopIteration as e: outcome = e.value
-            
+
+            halt = halt or _halt_after(outcome, tool_name)  # [LOCAL PATCH loop-bailout]
             if outcome.should_exit: 
                 exit_reason = {'result': 'EXITED', 'data': outcome.data}; break
             if not outcome.next_prompt: 

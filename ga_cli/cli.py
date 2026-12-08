@@ -50,15 +50,20 @@ COMMANDS = {
         "desc": "启动基于 PyQt5 的完整桌面聊天界面（气泡代码高亮、文件拖拽、历史搜索）",
         "cmd": ["python", "{FRONTENDS}/qtapp.py"],
     },
+    "wechat": {
+        "help": "启动微信机器人 (wechatapp)",
+        "desc": "启动微信自动回复机器人",
+        "cmd": ["python", "{FRONTENDS}/wechatapp.py"],
+    },
     "configure": {
         "help": "运行初始配置向导 (configure_mykey.py)",
         "desc": "首次安装后配置 API Key、模型参数等基础设置",
         "cmd": ["python", "{PROJECT_DIR}/assets/configure_mykey.py"],
     },
     "hub": {
-        "help": "启动 Hub 管理器 (launcher)",
-        "desc": "启动 hub 前端管理面板（系统托盘 + 浏览器界面）",
-        "cmd": ["python", "{PROJECT_DIR}/hub.pyw"],
+        "help": "启动本机服务管理器 (service_manager)",
+        "desc": "启动本机服务管理窗口（Tkinter）",
+        "cmd": ["python", "{PROJECT_DIR}/service_manager.pyw"],
     },
     "tui": {
         "help": "启动终端 TUI (tuiapp)",

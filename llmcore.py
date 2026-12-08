@@ -1,54 +1,114 @@
 import os, json, re, time, requests, sys, threading, urllib3, base64, importlib, uuid, pathlib, copy
 from datetime import datetime
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+_INFLIGHT = {}  # thread ident -> live socket; lets abort() close it even before response headers arrive
+_orig_conn_request = urllib3.connection.HTTPConnection.request
+def _conn_request_hook(self, *a, **k):  # after request() the socket is connected+sent; conn.sock may later be None'd by http.client
+    r = _orig_conn_request(self, *a, **k); _INFLIGHT[threading.get_ident()] = self.sock; return r
+urllib3.connection.HTTPConnection.request = _conn_request_hook
 _RESP_CACHE_KEY = str(uuid.uuid4()); _RESP_CODEX_KEY = str(uuid.uuid4())
 _ROOT = os.path.dirname(os.path.abspath(__file__))
 if _ROOT not in sys.path: sys.path.append(_ROOT)
 
-def _load_mykeys():
-    global _mykey_path
-    try:
+class MyKeys:
+    def __init__(self):
+        self.path = self.mtime = self.updated_at = None
+        self.data = {}
+        self.lock = threading.Lock()
+
+    def _load(self):
         sys.modules.pop('mykey', None)
-        import mykey; _mykey_path = mykey.__file__
-        return {k: v for k, v in vars(mykey).items() if not k.startswith('_')}
-    except ImportError as e:
-        if getattr(e, 'name', None) != 'mykey':
-            raise Exception(f'[ERROR] mykey.py found but failed to import: {e}') from e
-    except SyntaxError as e:
-        raise Exception(f'[ERROR] mykey.py has syntax error: {e}') from e
-    p = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'mykey.json')
-    if not os.path.exists(p): raise Exception('[ERROR] mykey.py not found in sys.path and mykey.json not found. Run "python configure_mykey.py" or copy mykey_template.py to mykey.py and fill in your keys.')
-    with open(_mykey_path := p, encoding='utf-8') as f: mk = json.load(f)
-    if isinstance(mk, dict) and 'remote_url' in mk: return requests.get(mk['remote_url'], timeout=10).json()
-    return mk
+        spec = importlib.util.find_spec('mykey')
+        if spec is not None:
+            path = spec.origin
+            mt = os.stat(path).st_mtime_ns
+            module = importlib.util.module_from_spec(spec)
+            sys.modules['mykey'] = module
+            # Compile source directly: pyc timestamps only have second precision.
+            try:
+                exec(compile(spec.loader.get_source('mykey'), path, 'exec'), module.__dict__)
+            except BaseException:
+                sys.modules.pop('mykey', None)
+                raise
+            data = {k: v for k, v in vars(module).items() if not k.startswith('_')}
+        else:
+            path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'mykey.json')
+            mt = os.stat(path).st_mtime_ns
+            with open(path, encoding='utf-8') as f: data = json.load(f)
+            if isinstance(data, dict) and 'remote_url' in data:
+                data = requests.get(data['remote_url'], timeout=10).json()
+        if not isinstance(data, dict): raise ValueError('mykey configuration must be a dict')
+        if os.stat(path).st_mtime_ns != mt: raise RuntimeError('mykey changed while loading')
+        return data, path, mt
 
-_mykey_lock = threading.Lock()
-_mykey_path = _mykey_mtime = None
+    def reload(self, force=False):
+        with self.lock:
+            try:
+                mt = os.stat(self.path).st_mtime_ns if self.path else None
+                if not force and self.updated_at is not None and mt == self.mtime:
+                    return self.data, self.updated_at, False
+                data, path, mt = self._load()
+                self.data, self.path, self.mtime = data, path, mt
+                self.updated_at = max(time.monotonic_ns(), (self.updated_at or 0) + 1)
+                print(f'[Info] Load mykeys from {self.path}')
+                return self.data, self.updated_at, True
+            except Exception:
+                return self.data, self.updated_at, False
+
+    def snapshot(self):
+        data, updated_at, _ = self.reload()
+        return data, updated_at
+
+
+mykeys_store = MyKeys()
+
 def reload_mykeys():
-    global _mykey_mtime
-    try:
-        mt = os.stat(_mykey_path).st_mtime_ns if _mykey_path else -1
-        if mt == _mykey_mtime: return globals().get('mykeys', {}), False
-        with _mykey_lock: mk = _load_mykeys()
-        _mykey_mtime = os.stat(_mykey_path).st_mtime_ns
-        print(f'[Info] Load mykeys from {_mykey_path}')
-        globals().update(mykeys=mk)
-        return mk, True
-    except: return globals().get('mykeys', {}), False
+    data, _, changed = mykeys_store.reload()
+    return data, changed
 
-def __getattr__(name):  # once guard in PEP 562
+def _load_mykeys():
+    with mykeys_store.lock:
+        return mykeys_store._load()[0]
+
+def __getattr__(name):
     if name == 'mykeys': return reload_mykeys()[0]
     raise AttributeError(f"module 'llmcore' has no attribute {name}")
 
-def compress_history_tags(messages, keep_recent=10, max_len=800, force=False, interval=5):
-    """Compress <thinking>/<tool_use>/<tool_result> tags in older messages to save tokens."""
+try:  # [LOCAL PATCH I] 结构化截断（stdlib trunc_policy，fail-closed）
+    from trunc_policy import cap_text as _cap_text
+except Exception:  # pragma: no cover
+    _cap_text = None
+
+
+def compress_history_tags(messages, keep_recent=10, max_len=800, force=False, interval=5, preserve=True):
+    """Preserve source evidence by default; destructive legacy cutting is opt-in.
+
+    [LOCAL PATCH preserve] A verified Smart Trim handoff, not tag truncation, is
+    the loss boundary. Even force=True must not override that safety boundary.
+    """
+    if preserve and not force: return messages  # 默认不动；显式 force=True 才走截断
+    # [LOCAL PATCH I] 证据保护：含真实 tool_use/tool_result/tool_calls 协议块的历史不裁。
+    for _m in messages:
+        _c = _m.get('content')
+        if _m.get('tool_calls'):
+            return messages
+        if isinstance(_c, list) and any(isinstance(_b, dict) and _b.get('type') in ('tool_use', 'tool_result') for _b in _c):
+            return messages
     compress_history_tags._cd = getattr(compress_history_tags, '_cd', 0) + 1
     if force: compress_history_tags._cd = 0
     if compress_history_tags._cd % interval != 0: return messages
     _before = sum(len(json.dumps(m, ensure_ascii=False)) for m in messages)
     _pats = {tag: re.compile(rf'(<{tag}>)([\s\S]*?)(</{tag}>)') for tag in ('thinking', 'think', 'tool_use', 'tool_result')}
-    _hist_pat = re.compile(r'<(history|key_info|earlier_context)>[\s\S]*?</\1>')
-    def _trunc_str(s): return s[:max_len//2] + '\n...[Truncated]...\n' + s[-max_len//2:] if isinstance(s, str) and len(s) > max_len else s
+    _hist_pat = re.compile(r'<(history|key_info|earlier_context|global_memory)>[\s\S]*?</\1>')
+    def _trunc_str(s):
+        if not (isinstance(s, str) and len(s) > max_len):
+            return s
+        if _cap_text is not None:  # [LOCAL PATCH I] JSON→schema+sample；日志→错误簇+尾
+            try:
+                return _cap_text(s, max_len)
+            except Exception:
+                pass
+        return s[:max_len//2] + '\n...[Truncated]...\n' + s[-max_len//2:]
     def _trunc(text):
         text = _hist_pat.sub(lambda m: f'<{m.group(1)}>[...]</{m.group(1)}>', text)
         for pat in _pats.values(): text = pat.sub(lambda m: m.group(1) + _trunc_str(m.group(2)) + m.group(3), text)
@@ -99,6 +159,45 @@ print = safeprint
 
 STATS = {}
 
+# [LOCAL PATCH N] structural 400 guards -------------------------------------
+def _sanitize_tail_for_request(messages):
+    """Patch N: ensure request does not end with a model turn (API 400 guard).
+    Drops trailing assistant messages; if all-assistant, appends a synthetic user nudge."""
+    while messages and messages[-1].get('role') == 'assistant':
+        messages = messages[:-1]
+    if not messages or all(m.get('role') != 'user' for m in messages):
+        messages = [*messages, {"role": "user", "content": [{"type": "text", "text": "continue"}]}]
+    return messages
+
+def _sanitize_responses_input(items):
+    """Patch N-3: sanitize converted Responses-API input; drop trailing model-turn items
+    (role=assistant messages / function_call without its output)."""
+    def _is_model_turn(it):
+        if not isinstance(it, dict): return True
+        if it.get('type') in ('function_call', 'reasoning'): return True
+        return it.get('role') == 'assistant'
+    while items and _is_model_turn(items[-1]):
+        items = items[:-1]
+    if not items or not any(isinstance(it, dict) and (it.get('type') == 'function_call_output' or it.get('role') in ('user', 'developer', 'system')) for it in items):
+        items = [*items, {"role": "user", "content": [{"type": "input_text", "text": "continue"}]}]
+    return items
+
+def _repair_structural_400(payload):
+    """Patch N-3: try to fix a structural HTTP-400 payload in place; True if repaired."""
+    for key in ('input', 'messages'):
+        msgs = payload.get(key)
+        if isinstance(msgs, list) and msgs:
+            if key == 'input' and all(isinstance(m, dict) for m in msgs):
+                fixed = _sanitize_responses_input(msgs)
+            else:
+                last = msgs[-1]
+                if not isinstance(last, dict) or last.get('role') != 'assistant': return False
+                fixed = _sanitize_tail_for_request([m for m in msgs if isinstance(m, dict)])
+            payload[key] = fixed
+            return fixed != msgs
+    return False
+# --------------------------------------------------------------------------
+
 def trim_messages_history(history, sess):
     cap = sess.context_win * 3
     target = int(cap * getattr(sess, 'trim_keep_rate', 0.6))
@@ -107,6 +206,7 @@ def trim_messages_history(history, sess):
     compress_history_tags(history, interval=getattr(sess, 'cut_msg_interval', 7))
     STATS.update(ctx=(c := cost(history)), msgs=len(history)); print(f'[Debug] Current context: {c} chars, {len(history)} messages.')
     if c <= cap: return
+
     compress_history_tags(history, keep_recent=4, force=True)
     if cost(history) <= target: return
     pre, post = history[:kp], history[kp:]; costs = [len(json.dumps(m, ensure_ascii=False)) for m in post]; c = cost(pre) + sum(costs); i = 0
@@ -439,6 +539,7 @@ def _stamp_oai_cache_markers(messages, model):
             messages[idx] = {**messages[idx], 'content': c}
 
 def _stream_with_retry(sess, url, headers, payload, parse_fn):
+    repaired_400 = False  # [LOCAL PATCH N-3] one-shot structural-400 repair flag
     STATS['session'] = sess.name
     _RETRYABLE = {408, 409, 425, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524, 525, 526, 527, 529}
     cap = float(getattr(sess, 'max_retry_after', 60.0))
@@ -459,6 +560,7 @@ def _stream_with_retry(sess, url, headers, payload, parse_fn):
         STATS.update(t_start=time.time(), t_ttft=None)
         if not sess.stream: STATS['t_ttft'] = STATS['t_start']
         try:
+            sess._tid = threading.get_ident()  # abort() looks up _INFLIGHT[_tid]
             with requests.post(url, headers=headers, json=payload, stream=sess.stream, 
                                timeout=(sess.connect_timeout, sess.read_timeout), proxies=sess.proxies, verify=sess.verify) as r:
                 sess.active_response = r
@@ -469,10 +571,21 @@ def _stream_with_retry(sess, url, headers, payload, parse_fn):
                         print(f"[LLM Retry] HTTP {r.status_code}, retry in {d:.1f}s ({attempt+1}/{sess.max_retries+1})")
                         if _sleep(d): return []
                         continue
+                    if r.status_code == 400 and not repaired_400 and _repair_structural_400(payload):  # [LOCAL PATCH N-3]
+                        repaired_400 = True
+                        print("[LLM Retry] HTTP 400 structural (model-turn tail?), payload repaired, retrying once")
+                        continue
                     try: body = r.text.strip()[:500]
                     except: body = ""
                     err = f"!!!Error: HTTP {r.status_code}" + (f" (retry-after > {cap:.0f}s)" if d is None and r.status_code in _RETRYABLE and attempt < sess.max_retries else "") + (f": {body}" if body else "")
                     yield err; return [{"type": "text", "text": err}]
+                if sess.stream:  # TTFT = first SSE event (prefill done), not first visible chunk; hidden thinking must count in decode window
+                    _il = r.iter_lines
+                    def _probe(*a, **k):
+                        for line in _il(*a, **k):
+                            if line and STATS.get('t_ttft') is None: STATS['t_ttft'] = time.time()
+                            yield line
+                    r.iter_lines = _probe
                 gen = parse_fn(r)
                 try:
                     while True:
@@ -502,6 +615,7 @@ def _stream_with_retry(sess, url, headers, payload, parse_fn):
 def _openai_stream(sess, messages):
     model, api_mode = sess.model, sess.api_mode
     ml = model.lower()
+    messages = _sanitize_tail_for_request(list(messages))  # [LOCAL PATCH N-2] never send a request ending with a model turn
     temperature = sess.temperature
     if 'kimi' in ml or 'moonshot' in ml: temperature = 1
     elif 'minimax' in ml: temperature = max(0.01, min(temperature, 1.0))  # MiniMax requires temp in (0, 1]
@@ -628,7 +742,7 @@ class BaseSession:
         self.api_key = cfg['apikey']
         self.api_base = cfg['apibase'].rstrip('/')
         self.model = cfg.get('model', '')
-        default_context_win = 35000; default_cut_msg_interval = 7
+        default_context_win = 38000; default_cut_msg_interval = 8
         if 'deepseek' in self.model.lower():
             default_context_win = 80000; default_cut_msg_interval = 25; self.trim_keep_rate = 0.3
         self.context_win = cfg.get('context_win', default_context_win)
@@ -661,7 +775,7 @@ class BaseSession:
         self.api_mode = 'responses' if mode in ('responses', 'response') else 'chat_completions'
         self.temperature = cfg.get('temperature', 1)
         self.max_tokens = cfg.get('max_tokens')
-        self.default_ua = "claude-cli/2.1.251 (external, cli)"
+        self.default_ua = "claude-cli/2.1.280 (external, cli)"
         self.user_agent = cfg.get("user_agent", self.default_ua)
     def _apply_claude_thinking(self, payload):
         if self.thinking_type:
@@ -712,29 +826,6 @@ def _ensure_thinking_blocks(messages, model):
         if not has_thinking: m["content"] = [{"type": "thinking", "thinking": "...", "signature": "placeholder"}, *c]
     return messages
 
-class ClaudeSession(BaseSession):
-    def raw_ask(self, messages):
-        messages = _fix_messages(messages)
-        if self.max_tokens is None: self.max_tokens = 8192
-        headers = {"x-api-key": self.api_key, "Content-Type": "application/json", "anthropic-version": "2023-06-01", "anthropic-beta": "prompt-caching-2024-07-31"}
-        payload = {"model": self.model, "messages": messages, "max_tokens": self.max_tokens, "stream": self.stream}
-        if self.temperature != 1: payload["temperature"] = self.temperature
-        self._apply_claude_thinking(payload)
-        if self.system: payload["system"] = [{"type": "text", "text": self.system, "cache_control": {"type": "persistent"}}]
-        url = auto_make_url(self.api_base, "messages")
-        parse_fn = (lambda r: _parse_claude_sse(r.iter_lines())) if self.stream else (lambda r: _parse_claude_json(r.json()))
-        return (yield from _stream_with_retry(self, url, headers, payload, parse_fn))
-    def make_messages(self, raw_list):
-        msgs = _drop_unsigned_thinking([{"role": m['role'], "content": list(m['content'])} for m in raw_list])
-        user_idxs = [i for i, m in enumerate(msgs) if m['role'] == 'user']
-        for idx in user_idxs[-2:]:
-            msgs[idx]["content"][-1] = dict(msgs[idx]["content"][-1], cache_control={"type": "ephemeral"})
-        return msgs
-
-class LLMSession(BaseSession):
-    def raw_ask(self, messages): return (yield from _openai_stream(self, messages))
-    def make_messages(self, raw_list): return _msgs_claude2oai(_fix_messages(raw_list))
-
 def _fix_messages(messages):
     if not messages: return messages
     W = lambda c: c if isinstance(c, list) else [{"type": "text", "text": str(c)}]
@@ -772,24 +863,33 @@ def _fix_messages(messages):
     for m in merged: m['content'] = [b for b in m['content'] if not (isinstance(b, dict) and b.get('type') == 'text' and not (b.get('text') or '').strip())] or [{"type": "text", "text": "."}]
     return merged
 
+def _cc_system(system, compat='off'):  # off | simple | half(未来 full)
+    b = [{"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude.", "cache_control": {"type": "ephemeral"}}] if compat != 'off' or not system else []
+    if compat in ('half', 'full'): b.append({"type": "text", "text": open(os.path.join(_ROOT, 'assets', 'cc_system_template.txt'), encoding='utf-8').read()})
+    return b + ([{"type": "text", "text": system}] if system else [])
+
 class NativeClaudeSession(BaseSession):
-    native_ua = "claude-cli/2.1.251 (native, cli)"
+    native_ua = "claude-cli/2.1.280 (native, cli)"
     def __init__(self, cfg):
         super().__init__(cfg)
-        self.fake_cc_system_prompt = cfg.get("fake_cc_system_prompt", False)
+        self.claude_compat = cfg.get("claude_compat") or ("simple" if cfg.get("fake_cc_system_prompt") else "off")
+        self.fake_cc_system_prompt = self.claude_compat != "off"
         self._session_id = str(uuid.uuid4())
         self._account_uuid = str(uuid.uuid4())
         self._device_id = uuid.uuid4().hex + uuid.uuid4().hex[:32]
         self.tools = None
         if self.user_agent == self.default_ua: self.user_agent = self.native_ua
         self.api_key_header = str(cfg.get('api_key_header', 'auto')).strip().lower()
+        self.show_thinking = bool(cfg.get('show_thinking'))  # True: stream thinking text (like CC showThinkingSummaries)
     def raw_ask(self, messages):
         if self.max_tokens is None: self.max_tokens = 8192
         model = self.model
         messages = _fix_messages(messages)
         if 'claude' in model.lower(): messages = _drop_unsigned_thinking(messages)
         messages = _ensure_thinking_blocks(messages, self.model)
+        messages = _sanitize_tail_for_request(messages)  # [LOCAL PATCH N-2] claude path tail guard
         beta_parts = ["claude-code-20250219", "interleaved-thinking-2025-05-14", "redact-thinking-2026-02-12", "thinking-token-count-2026-05-13", "context-management-2025-06-27", "prompt-caching-scope-2026-01-05", "mid-conversation-system-2026-04-07", "effort-2025-11-24", "fallback-credit-2026-06-01"]
+        if self.show_thinking: beta_parts.remove("redact-thinking-2026-02-12")
         if "[1m]" in model.lower():
             beta_parts.insert(1, "context-1m-2025-08-07"); model = model.replace("[1m]", "").replace("[1M]", "")
         headers = {"Content-Type": "application/json", "anthropic-version": "2023-06-01",
@@ -814,11 +914,7 @@ class NativeClaudeSession(BaseSession):
             tools = [dict(t) for t in claude_tools]; tools[-1]["cache_control"] = {"type": "ephemeral"}
             payload["tools"] = tools
         else: print("[ERROR] No tools provided for this session.")
-        payload['system'] = [{"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude.", "cache_control": {"type": "ephemeral"}}]
-        #payload['system'][0]['text'] += f"\nPlatform: {sys.platform}"
-        if self.system:
-            if self.fake_cc_system_prompt: payload["system"].append({"type": "text", "text": self.system})
-            else: payload["system"] = [{"type": "text", "text": self.system}]
+        payload['system'] = _cc_system(self.system, self.claude_compat)
         user_idxs = [i for i, m in enumerate(messages) if m['role'] == 'user']
         for idx in user_idxs[-2:]:
             messages[idx] = {**messages[idx], "content": list(messages[idx]["content"])}
@@ -890,117 +986,6 @@ class MockResponse:
         self.stop_reason = 'tool_use' if tool_calls else stop_reason
     def __repr__(self):    
         return f"<MockResponse thinking={bool(self.thinking)}, content='{self.content}', tools={bool(self.tool_calls)}>"
-
-class ToolClient:
-    def __init__(self, backend, auto_save_tokens=True):
-        self.backend = backend
-        self.auto_save_tokens = auto_save_tokens
-        self.last_tools = ''
-        self.name = self.backend.name
-        self.total_cd_tokens = 0
-        self.log_path = None
-
-    def chat(self, messages, tools=None):
-        tools = json.loads(json.dumps(tools, ensure_ascii=False)) if tools else tools
-        for t in tools or []:
-            f = t.get('function', {})
-            if f.get('name') == 'file_write':
-                props = f.get('parameters', {}).get('properties', {})
-                props.pop('content', None)
-                extra = '. Content must be placed in <file_content> tags in reply body, not in args'
-                if extra not in f.get('description', ''): f['description'] = f.get('description', '') + extra
-                break
-        full_prompt = self._build_protocol_prompt(messages, tools)
-        print("Full prompt length:", len(full_prompt), 'chars')
-        gen = self.backend.ask(full_prompt)
-        _write_llm_log('Prompt', full_prompt, self.log_path)
-        raw_text = ''
-        for chunk in gen:
-            raw_text += chunk; yield chunk
-        _write_llm_log('Response', raw_text, self.log_path, model=self.backend.model)
-        return self._parse_mixed_response(raw_text)
-
-    def _prepare_tool_instruction(self, tools):
-        tool_instruction = ""
-        if not tools: return tool_instruction
-        tools_json = json.dumps(tools, ensure_ascii=False, separators=(',', ':'))
-        _en = os.environ.get('GA_LANG') == 'en'
-        if _en:
-            tool_instruction = f"""
-### Interaction Protocol (must follow strictly, always in effect)
-Follow these steps to think and act:
-1. **Think**: Analyze the current situation and strategy inside `<thinking>` tags.
-2. **Summarize**: Output a minimal one-line (<30 words) physical snapshot in `<summary>`: new info from last tool result + current tool call intent. This goes into long-term working memory. Must contain real information, no filler.
-3. **Act**: If you need to call tools, output one or more **<tool_use> blocks** after your reply, then stop.
-"""
-        else:
-            tool_instruction = f"""
-### 交互协议 (必须严格遵守，持续有效)
-请按照以下步骤思考并行动：
-1. **思考**: 在 `<thinking>` 标签中先进行思考，分析现状和策略。
-2. **总结**: 在 `<summary>` 中输出*极为简短*的高度概括的单行（<30字）物理快照，包括上次工具调用结果产生的新信息+本次工具调用意图。此内容将进入长期工作记忆，记录关键信息，严禁输出无实际信息增量的描述。
-3. **行动**: 如需调用工具，请在回复正文之后输出一个（或多个）**<tool_use>块**，然后结束。
-"""
-        tool_instruction += f'\nFormat: ```<tool_use>{{"name": "tool_name", "arguments": {{...}}}}</tool_use>```\n\n### Tools (mounted, always in effect):\n{tools_json}\n'
-        if self.auto_save_tokens and self.last_tools == tools_json:
-            tool_instruction = "\n### Tools: still active, **ready to call**. Protocol unchanged.\n" if _en else "\n### 工具库状态：持续有效（code_run/file_read等），**可正常调用**。调用协议沿用。\n"
-        else: self.total_cd_tokens = 0
-        self.last_tools = tools_json
-        return tool_instruction
-
-    def _build_protocol_prompt(self, messages, tools):
-        system_content = next((m['content'] for m in messages if m['role'].lower() == 'system'), "")
-        history_msgs = [m for m in messages if m['role'].lower() != 'system']
-        tool_instruction = self._prepare_tool_instruction(tools)
-        system = ""; user = ""
-        if system_content: system += f"{system_content}\n"
-        system += f"{tool_instruction}"
-        for m in history_msgs:
-            role = "USER" if m['role'] == 'user' else "ASSISTANT"
-            user += f"=== {role} ===\n"
-            for tr in m.get('tool_results', []): user += f'<tool_result>{tr["content"]}</tool_result>\n'
-            user += str(m['content']) + "\n"
-            self.total_cd_tokens += len(user) // 3
-        if self.total_cd_tokens > 9000: self.last_tools = ''
-        user += "=== ASSISTANT ===\n" 
-        return system + user
-
-    def _parse_mixed_response(self, text):
-        remaining_text = text; thinking = ''
-        think_match = re.search(r"<think(?:ing)?>(.*?)</think(?:ing)?>", text, re.DOTALL)
-        if think_match:
-            thinking = think_match.group(1).strip()
-            remaining_text = re.sub(r"<think(?:ing)?>(.*?)</think(?:ing)?>", "", remaining_text, flags=re.DOTALL)
-        tool_calls, remaining_text = _parse_text_tool_calls(remaining_text)
-        if not tool_calls:
-            json_strs = []; errors = []
-            if '<tool_use>' in remaining_text:
-                weaktoolstr = remaining_text.split('<tool_use>')[-1].strip().strip('><')
-                json_str = weaktoolstr if weaktoolstr.endswith('}') else ''
-                if json_str == '' and '```' in weaktoolstr and weaktoolstr.split('```')[0].strip().endswith('}'):
-                    json_str = weaktoolstr.split('```')[0].strip()
-                if json_str: json_strs.append(json_str)
-                remaining_text = remaining_text.replace('<tool_use>'+weaktoolstr, "")
-            elif '"name":' in remaining_text and '"arguments":' in remaining_text:
-                json_match = re.search(r'\{.*"name":.*\}', remaining_text, re.DOTALL)
-                if json_match:
-                    json_strs.append(json_match.group(0).strip())
-                    remaining_text = remaining_text.replace(json_match.group(0), "").strip()
-            for json_str in json_strs:
-                try:
-                    data = tryparse(json_str)
-                    func_name = data.get('name') or data.get('function') or data.get('tool')
-                    args = data.get('arguments') or data.get('args') or data.get('params') or data.get('parameters')
-                    if args is None: args = data
-                    if func_name: tool_calls.append(MockToolCall(func_name, args))
-                except json.JSONDecodeError:
-                    errors.append(f'Failed to parse tool_use JSON: {json_str[:200]}')
-                    self.last_tools = ''
-                except: pass
-            if not tool_calls:
-                for e in errors:
-                    print(f"[Warn] {e}"); tool_calls.append(MockToolCall('bad_json', {'msg': e}))
-        return MockResponse(thinking, remaining_text.strip(), tool_calls, text)
 
 def _parse_text_tool_calls(content):
     """Fallback: extract tool calls from text when model doesn't use native tool_use blocks."""
@@ -1210,19 +1195,24 @@ class NativeToolClient:
         if resp and hasattr(resp, 'tool_calls') and resp.tool_calls: self._pending_tool_ids = [tc.id for tc in resp.tool_calls]
         return resp
 
-def resolve_session(cfg_name):
-    cfg = reload_mykeys()[0].get(cfg_name)
+def resolve_session(cfg_name, cfg=None):
+    if cfg is None: cfg = reload_mykeys()[0].get(cfg_name)
     if not cfg: raise ValueError(f"Config '{cfg_name}' not in mykey")
-    cfg['_mykey_name'] = cfg_name
+    cfg = {**cfg, '_mykey_name': cfg_name}
     if 'native' in cfg_name: return (NativeClaudeSession if 'claude' in cfg_name else NativeOAISession)(cfg=cfg)
+    print(f"[Legacy] {cfg_name} → 非native文本协议路径(待淘汰, 见legacy_llmcore.py)")
     if 'claude' in cfg_name: return ClaudeSession(cfg=cfg)
     return LLMSession(cfg=cfg) if 'oai' in cfg_name else None
 
-def resolve_client(cfg_name):
-    s = resolve_session(cfg_name)
+def resolve_client(cfg_name, cfg=None):
+    s = resolve_session(cfg_name, cfg)
     return (NativeToolClient(s) if isinstance(s, (NativeClaudeSession, NativeOAISession)) else ToolClient(s)) if s else None
 
 def fast_ask(prompt, cfg_name):
     sess = resolve_session(cfg_name)
     if not sess: raise ValueError(f"fast_ask: '{cfg_name}' unsupported")
     return "".join(sess.raw_ask([{"role": "user", "content": prompt}]))
+
+# legacy三件套(待淘汰)已分离至legacy_llmcore.py, 由其尾部回挂名(禁本行前import)
+try: import legacy_llmcore
+except AttributeError: pass  # legacy先import时半初始化, 其尾部自会回挂

@@ -4,7 +4,7 @@
 
 ## 数据源
 
-`../memory/L4_raw_sessions/all_histories.txt`（`compress_session.py` 产出）。不存在则先运行脚本。只读 user 内容。
+`all_histories.txt`（`compress_session.py` 产出）。不存在则先运行脚本。只读 user 内容。
 
 ## 执行约束
 
