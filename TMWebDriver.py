@@ -41,6 +41,8 @@ class TMWebDriver:
     def __init__(self, host: str = '127.0.0.1', port: int = 18765):  
         self.host, self.port = host, port
         self.sessions, self.results, self.acks = {}, {}, {}
+        self.exec_events = {}  # exec_id -> Event: 结果写入唤醒(execute_js等待环), 见_put_result
+        self.exp_tokens = {}  # exp_*受限接口: token -> {'ws_client':固定连接,'tabs':{本组tabId:URL}}
         self.default_session_id = None  
         self.latest_session_id = None  
         self.is_remote = socket.socket().connect_ex((host, port+1)) == 0
@@ -83,9 +85,9 @@ class TMWebDriver:
         def result():
             data = request.json
             if data.get('type') == 'result':  
-                self.results[data.get('id')] = {'success': True, 'data': data.get('result'), 'newTabs': data.get('newTabs', [])}  
+                self._put_result(data.get('id'), {'success': True, 'data': data.get('result'), 'newTabs': data.get('newTabs', [])})
             elif data.get('type') == 'error':  
-                self.results[data.get('id')] = {'success': False, 'data': data.get('error'), 'newTabs': data.get('newTabs', [])}  
+                self._put_result(data.get('id'), {'success': False, 'data': data.get('error'), 'newTabs': data.get('newTabs', [])})
             return 'ok'
 
         @app.route('/link', method=['GET','POST'])
@@ -99,11 +101,20 @@ class TMWebDriver:
                 session_id = data.get('sessionId')
                 code = data.get('code')
                 timeout = float(data.get('timeout', 10.0))
-                try: result = self.execute_js(code, timeout=timeout, session_id=session_id)
+                try: result = self.execute_js(code, timeout=timeout, session_id=session_id,
+                                              allow_fallback=bool(data.get('allowFallback', True)),
+                                              skip_new_tab_grace=bool(data.get('skipNewTabGrace', False)))
                 except Exception as e: return json.dumps({'r': {'error': str(e)}}, ensure_ascii=False)
                 try: safe_print('[remote result]', (str(code)[:50] + ' RESULT:' +str(result)[:50]).replace('\n', ' '))
                 except Exception: pass
                 return json.dumps({'r': result}, ensure_ascii=False)
+            if isinstance(data.get('cmd'), str) and data['cmd'].startswith('exp_'):
+                # 调用方鉴权缺口：现有条件无法可靠建立双方信任（环境变量可继承可伪造，
+                # loopback/Origin不证明身份），exp_*无条件拒绝，不受任何环境开关影响。
+                # 最小缺口 = 带外预共享秘密 + 逐请求签名验证（未实现）。
+                bottle.abort(404)
+                try: return json.dumps({'r': self._exp_handle(data)}, ensure_ascii=False)
+                except Exception as e: return json.dumps({'r': {'ok': False, 'error': 'exp: %s' % e}}, ensure_ascii=False)
             return 'ok'
         def run():
             from wsgiref.simple_server import make_server, WSGIServer, WSGIRequestHandler
@@ -114,6 +125,12 @@ class TMWebDriver:
             make_server(self.host, self.port+1, app, server_class=_T, handler_class=_H).serve_forever()
         http_thread = threading.Thread(target=run, daemon=True)
         http_thread.start()  
+
+    def _put_result(self, exec_id, value):
+        # 结果写入统一入口: 写 results 后立即 set 事件唤醒 execute_js 等待环(替代固定sleep轮询)
+        self.results[exec_id] = value
+        ev = self.exec_events.pop(exec_id, None)
+        if ev is not None: ev.set()
 
     def clean_sessions(self):
         sids = list(self.sessions.keys())
@@ -149,9 +166,9 @@ class TMWebDriver:
                             else: driver._register_client(session_id, self, session_info)
                     elif data.get('type') == 'ack': driver.acks[data.get('id','')] = True
                     elif data.get('type') == 'result':  
-                        driver.results[data.get('id')] = {'success': True, 'data': data.get('result'), 'newTabs': data.get('newTabs', [])}  
+                        driver._put_result(data.get('id'), {'success': True, 'data': data.get('result'), 'newTabs': data.get('newTabs', [])})
                     elif data.get('type') == 'error':  
-                        driver.results[data.get('id')] = {'success': False, 'data': data.get('error'), 'newTabs': data.get('newTabs', [])}  
+                        driver._put_result(data.get('id'), {'success': False, 'data': data.get('error'), 'newTabs': data.get('newTabs', [])})
                 except Exception as e:  
                     safe_print(f"Error handling message: {e}")  
                     if hasattr(self, 'data'): safe_print(self.data)  
@@ -160,7 +177,7 @@ class TMWebDriver:
                 safe_print(f"WS Connection closed: {self.address}")
                 driver._unregister_client(self)  
         
-        self.server = WebSocketServer(self.host, self.port, JSExecutor)  
+        self.server = WebSocketServer(self.host, self.port, JSExecutor, select_interval=0.005)  
         server_thread = threading.Thread(target=self.server.serve_forever)  
         server_thread.daemon = True  
         server_thread.start()  
@@ -185,12 +202,19 @@ class TMWebDriver:
         for session in self.sessions.values():
             if session.ws_client == client: session.mark_disconnected()
     
-    def execute_js(self, code, timeout=15, session_id=None) -> Any:  
-        if session_id is None: session_id = str(self.default_session_id)
+    def execute_js(self, code, timeout=15, session_id=None, allow_fallback=True, skip_new_tab_grace=False) -> Any:  
+        if session_id is None:
+            if not allow_fallback:
+                raise ValueError("allow_fallback=False 时必须显式提供 session_id（禁止使用 default_session_id 回退）")
+            session_id = str(self.default_session_id)
+        else:
+            session_id = str(session_id)
         if self.is_remote:
             safe_print('remote_execute_js')
-            response = self._remote_cmd({"cmd": "execute_js", "sessionId": session_id, 
-                                         "code": code, "timeout": str(timeout)}).get('r', {})
+            cmd = {"cmd": "execute_js", "sessionId": session_id, "code": code, "timeout": str(timeout)}
+            if not allow_fallback: cmd["allowFallback"] = False
+            if skip_new_tab_grace: cmd["skipNewTabGrace"] = True
+            response = self._remote_cmd(cmd).get('r', {})
             if response.get('error'): raise Exception(response['error'])
             return response
  
@@ -199,6 +223,8 @@ class TMWebDriver:
             time.sleep(3)
             session = self.sessions.get(session_id)
             if not session or not session.is_active(): 
+                if not allow_fallback:
+                    raise ValueError(f"会话ID {session_id} 未连接（禁止回退到其他会话）")
                 alive_sessions = [s for s in self.sessions.values() if s.is_active()]
                 if alive_sessions:
                     session = alive_sessions[0]  
@@ -206,13 +232,17 @@ class TMWebDriver:
                     session_id = self.default_session_id = session.id
                 if not session or not session.is_active(): 
                     raise ValueError(f"会话ID {session_id} 未连接")  
+        if not allow_fallback and getattr(session, 'type', None) != 'ext_ws':
+            raise ValueError(f"会话ID {session_id} 不是 ext_ws 扩展桥会话（禁止回退）")
 
         tp = session.type
         if tp not in ('ws', 'http', 'ext_ws'):
             raise ValueError(f"Unsupported session type: {tp}")
         exec_id = str(uuid.uuid4())  
+        _ev = threading.Event(); self.exec_events[exec_id] = _ev
         payload_dict = {'id': exec_id, 'code': code}
         if tp == 'ext_ws': payload_dict['tabId'] = int(session.id)
+        if skip_new_tab_grace: payload_dict['skipNewTabGrace'] = True
         payload = json.dumps(payload_dict)
 
         if tp in ['ws', 'ext_ws']: session.ws_client.send_message(payload)  
@@ -223,14 +253,16 @@ class TMWebDriver:
         hasjump = acked = False
 
         while exec_id not in self.results:  
-            time.sleep(0.2)  
+            _ev.wait(0.01)  # 事件唤醒: _put_result 写入结果即set; 0.01s上限仅为活性/超时/jump检查兜底
             if not acked and exec_id in self.acks:
                 acked = True; start_time = time.time()
             if tp in ['ws', 'ext_ws']:
                 if not session.is_active(): hasjump = True
                 if hasjump and session.is_active():
+                    self.exec_events.pop(exec_id, None)
                     return {'result': f"Session {session_id} reloaded.", "closed":1}
             if time.time() - start_time > timeout:  
+                self.exec_events.pop(exec_id, None)  # 超时/重载早退清理事件, 防泄漏
                 if tp in ['ws', 'ext_ws']:
                     if hasjump: return {'result': f"Session {session_id} reloaded and new page is loading...", 'closed':1}
                     if acked: return {"result": f"No response data in {timeout}s (ACK received, script may still be running)"}
@@ -251,6 +283,95 @@ class TMWebDriver:
         try: return requests.post(self.remote, headers={"Content-Type": "application/json"}, json=cmd, timeout=30).json()
         except (ConnectionError, requests.exceptions.ConnectionError):
             raise ConnectionError("TMWebDriver master未运行，看tmwebdriver_sop后台启动一个TMWebDriver")
+
+    # ===== exp_*: 受限实验标签生命周期(gold_scoped_ab专用) =====
+    # 信任面: 无法可靠鉴别受信实验客户端(环境变量可继承/loopback不证明身份)，
+    # 故 /link 的 exp_* 无条件拒绝(404)，不受环境开关影响；能力面代码保留待鉴权通道落地。
+    # 能力面: 白名单站点创建 / 内部ref定位(不接受外部tabId) / CDP方法固定, 钉死桥连接, 漂移即拒。
+    EXP_SITES = {'chatgpt': 'https://chatgpt.com/', 'gemini': 'https://gemini.google.com/app'}
+    def _exp_bridge_client(self):
+        clients = {id(s.ws_client): s.ws_client for s in self.sessions.values()
+                   if s.type == 'ext_ws' and s.is_active() and s.ws_client is not None}
+        if len(clients) != 1:
+            raise RuntimeError('扩展桥连接缺失或不唯一，拒绝exp绑定')
+        return list(clients.values())[0]
+
+    def _exp_wait(self, ws_client, envelope, timeout=10.0):
+        exec_id = str(uuid.uuid4())
+        ws_client.send_message(json.dumps({'id': exec_id, 'code': envelope}))
+        start = time.time()
+        while exec_id not in self.results:
+            time.sleep(0.1)
+            if time.time() - start > timeout:
+                raise RuntimeError('bridge no response in %.0fs, result uncertain' % timeout)
+        res = self.results.pop(exec_id)
+        self.acks.pop(exec_id, None)
+        return res  # {'success': bool, 'data': ...}；失败时data=桥错误原文
+
+    def _exp_handle(self, data):
+        cmd, token = data.get('cmd'), data.get('token')
+        if cmd == 'exp_bind':
+            ws_client = self._exp_bridge_client()
+            token = str(uuid.uuid4())
+            self.exp_tokens[token] = {'ws_client': ws_client, 'tabs': {}, 'nrefs': 0}
+            return {'ok': True, 'token': token}
+        rec = self.exp_tokens.get(token)
+        if rec is None: return {'ok': False, 'error': 'exp: invalid or expired token'}
+        if not any(s.type == 'ext_ws' and s.is_active() and s.ws_client is rec['ws_client']
+                   for s in self.sessions.values()):
+            del self.exp_tokens[token]
+            return {'ok': False, 'error': 'exp: bridge connection drifted; refuse to continue'}
+        if cmd == 'exp_new_tab':
+            site = data.get('site')
+            if site not in self.EXP_SITES: return {'ok': False, 'error': 'exp: site not allowed'}
+            res = self._exp_wait(rec['ws_client'], {'cmd': 'tabs', 'method': 'create',
+                                                    'url': self.EXP_SITES[site], 'active': False},
+                                 timeout=float(data.get('timeout', 20)))
+            if not res['success']: return {'ok': False, 'error': str(res['data'])}
+            info = res['data'] if isinstance(res['data'], dict) else {}
+            tab_id = info.get('id')
+            if not isinstance(tab_id, int) or isinstance(tab_id, bool):
+                return {'ok': False, 'error': 'exp: create receipt malformed', 'raw': str(info)[:200]}
+            rec['nrefs'] += 1
+            ref = rec['nrefs']
+            rec['tabs'][ref] = (tab_id, self.EXP_SITES[site])
+            return {'ok': True, 'ref': ref, 'url': info.get('url'), 'title': info.get('title')}
+        ref = data.get('ref')
+        if not isinstance(ref, int) or isinstance(ref, bool) or ref not in rec['tabs']:
+            return {'ok': False, 'error': 'exp: ref not issued by this token; no external tabId accepted'}
+        tab_id, owned_url = rec['tabs'][ref]
+        timeout = float(data.get('timeout', 10))
+        verify_env = {'cmd': 'cdp', 'tabId': tab_id, 'method': 'Runtime.evaluate',
+                      'params': {'expression': 'location.href', 'returnByValue': True}}
+        if cmd == 'exp_verify':
+            res = self._exp_wait(rec['ws_client'], verify_env, timeout)
+            if not res['success']: return {'ok': False, 'error': str(res['data'])}
+            try: href = res['data']['result']['value']
+            except (KeyError, TypeError):
+                return {'ok': False, 'error': 'exp: href unreadable', 'raw': str(res['data'])[:200]}
+            return {'ok': True, 'href': href,
+                    'allowed': isinstance(href, str) and href == owned_url}
+        if cmd == 'exp_close':
+            res = self._exp_wait(rec['ws_client'], {'cmd': 'cdp', 'tabId': tab_id,
+                                                    'method': 'Page.close'}, timeout)
+            if not res['success']:
+                return {'ok': False, 'closed': False, 'error': str(res['data'])}
+            try:
+                probe = self._exp_wait(rec['ws_client'], verify_env, timeout)
+            except Exception as e:
+                return {'ok': False, 'closed': False, 'verified_gone': False,
+                        'error': 'exp: disappearance probe uncertain (断连/超时不接受为证明), 阻止下一组: %s' % e}
+            ev = str(probe['data']).strip()
+            if (not probe['success']) and ev.lower() == 'no tab with id: %d' % tab_id:
+                del rec['tabs'][ref]
+                return {'ok': True, 'closed': True, 'verified_gone': True, 'evidence': ev}
+            return {'ok': False, 'closed': False, 'verified_gone': False,
+                    'error': 'exp: exact absence unconfirmed (不接受子串匹配), 阻止下一组',
+                    'probe': ev[:300]}
+        if cmd == 'exp_release':
+            del self.exp_tokens[token]
+            return {'ok': True}
+        return {'ok': False, 'error': 'exp: unknown cmd'}
 
     def get_all_sessions(self):  
         if self.is_remote:

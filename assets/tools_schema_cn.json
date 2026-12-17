@@ -1,73 +1,404 @@
 [
-  {"type": "function", "function": {
-    "name": "code_run",
-    "description": "代码执行器。优先使用python。支持Multi-call，并行时用script参数。无script参数时正文代码块会被执行，单次调用优先使用以免转义。禁硬编码大量数据",
-    "parameters": {"type": "object", "properties": {
-      "script": {"type": "string", "description": "[Optional] 要执行的代码。为免转义建议留空，改用正文代码块（与此参数互斥）"},
-      "type": {"type": "string", "enum": ["python", "powershell"], "description": "代码类型", "default": "python"},
-      "timeout": {"type": "integer", "description": "执行超时时间（秒）", "default": 60},
-      "cwd": {"type": "string", "description": "工作目录，默认为当前工作目录"},
-      "inline_eval": {"type": "boolean", "description": "不允许使用除非明确要求"}}}
-  }},
-  {"type": "function", "function": {
-    "name": "file_read",
-    "description": "读取文件内容。建议在修改文件前先读取，以确保获取最新的上下文和行号。支持分页读取或关键字搜索",
-    "parameters": {"type": "object", "properties": {
-      "path": {"type": "string", "description": "文件相对或绝对路径"},
-      "start": {"type": "integer", "description": "起始行号（从 1 开始）"},
-      "count": {"type": "integer", "description": "读取的行数", "default": 200},
-      "show_linenos": {"type": "boolean", "description": "是否显示行号，建议开启以辅助 file_patch 定位", "default": true}}}
-  }},
-  {"type": "function", "function": {
-    "name": "file_patch",
-    "description": "精细化局部文件修改。在文件中寻找唯一的 old_content 块并替换为 new_content。要求 old_content 必须在文件中唯一存在，且空格、缩进、换行必须与原文件完全一致。如果匹配失败，请使用 file_read 重新确认文件内容",
-    "parameters": {"type": "object", "properties": {
-      "path": {"type": "string", "description": "文件路径"},
-      "old_content": {"type": "string", "description": "文件中需要被替换的原始文本块（需确保唯一性）"},
-      "new_content": {"type": "string", "description": "替换后的新文本内容。支持 {{file:路径:起始行:结束行}} 语法引用文件内容，写入前自动展开"}}}
-  }},
-  {"type": "function", "function": {
-    "name": "file_write",
-    "description": "用于文件的新建、全量覆盖或追加写入。对于精细的代码修改，应优先使用 file_patch。写入内容支持 {{file:路径:起始行:结束行}} 语法引用文件片段，写入前自动展开",
-    "parameters": {"type": "object", "properties": {
-      "path": {"type": "string", "description": "文件路径"},
-      "content": {"type": "string"},
-      "mode": {"type": "string", "enum": ["overwrite", "append", "prepend"], "description": "写入模式覆盖、追加或在开头追加", "default": "overwrite"}}}
-  }},
-  {"type": "function", "function": {
-    "name": "web_scan",
-    "description": "获取当前页面的简化HTML内容和标签页列表。会移除隐藏/浮动/被遮盖的元素。切换页面后一般应先调用查看",
-    "parameters": {"type": "object", "properties": {
-      "tabs_only": {"type": "boolean", "description": "仅返回标签页列表和当前标签信息，不获取HTML内容"},
-      "switch_tab_id": {"type": "string", "description": "可选的标签页 ID。如果提供，系统将在扫描前切换到该标签页"},
-      "text_only": {"type": "boolean", "description": "只要纯文本不要HTML"}}}
-  }},
-  {"type": "function", "function": {
-    "name": "web_execute_js",
-    "description": "执行JS。支持Multi-call，用不同switch_tab_id并行操作多标签页。禁止猜测，准确操作以减少 web_scan 调用。无script参数时执行正文 ```javascript 块，以免转义",
-    "parameters": {"type": "object", "properties": {
-      "script": {"type": "string", "description": "[Optional] JS代码或路径。为免转义建议留空，改用正文代码块（与此参数互斥）"},
-      "save_to_file": {"type": "string", "description": "结果存文件，适合返回值较长时"},
-      "no_monitor": {"type": "boolean", "description": "跳过页面变更监控，省2-3秒。仅在纯读取信息时设置，页面操作时不要设置"},
-      "switch_tab_id": {"type": "string", "description": "可选的标签页 ID，切换到该标签页执行"}}}
-  }},
-  {"type": "function", "function": {
-    "name": "update_working_checkpoint",
-    "description": "短期工作便签，每轮自动注入上下文，防长任务信息丢失。前中期调用，非结束时。何时调用：(1)任务开始读SOP后，存用户需求和关键约束/参数（简单1-2步任务除外）；(2)子任务切换或上下文即将被冲刷前；(3)多次重试失败后，重读SOP并必须调用存储新发现；(4)切换新任务时更新内容，清旧进度但保留仍有效的约束。\n\n何时不调用：简单任务（1-2步且无严重约束）、任务已完成时（应当用长期结算工具）",
-    "parameters": {"type": "object", "properties": {
-      "key_info": {"type": "string", "description": "替换当前便签（<200 tokens）。增量更新：先回顾现有内容，保留仍有效的，再增删改。存：要避的坑、用户原始需求、关键参数/发现、文件路径、当前进度、下一步计划。不存：马上要用用完即丢的、上下文中显而易见的、用户已换全新任务时的旧任务信息。宁多更新不丢关键"},
-      "related_sop": {"type": "string", "description": "相关sop名称，可以多个，必要时需要再读"}}}
-  }},
-  {"type": "function", "function": {
-    "name": "ask_user",
-    "description": "当需要用户决策、提供额外信息或遇到无法自动解决的阻碍时，调用此工具中断任务并提问。多题时应一次调用",
-    "parameters": {"type": "object", "properties": {
-      "question": {"type": "string", "description": "多题时每题*独占*一行（带选项）"},
-      "candidates": {"type": "array", "items": {"type": "string"}, "description": "仅单题时可用。多题时留空"}}}
-  }},
-  {"type": "function", "function": {
-    "name": "start_long_term_update",
-    "description": "准备开始提炼记忆。发现值得长期记忆的信息（环境事实/用户偏好/避坑经验）时调用此工具。已记忆更新或在自主流程内时无需调用。超15轮完成的任务必须调用以沉淀经验",
-    "parameters": {"type": "object", "properties": {}}}
+  {
+    "type": "function",
+    "function": {
+      "name": "code_run",
+      "description": "代码执行器。优先使用python。支持Multi-call，并行时用script参数。无script参数时正文代码块会被执行，单次调用优先使用以免转义。禁硬编码大量数据",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "script": {
+            "type": "string",
+            "description": "[Optional] 要执行的代码。为免转义建议留空，改用正文代码块（与此参数互斥）"
+          },
+          "type": {
+            "type": "string",
+            "enum": [
+              "python",
+              "powershell"
+            ],
+            "description": "代码类型",
+            "default": "python"
+          },
+          "output_mode": {
+            "type": "string",
+            "enum": [
+              "legacy",
+              "narrow"
+            ],
+            "description": "Explicit narrow result: bounded summary, termination and raw archive recovery; default legacy. No inline_eval.",
+            "default": "legacy"
+          },
+          "timeout": {
+            "type": "integer",
+            "description": "执行超时时间（秒）",
+            "default": 60
+          },
+          "cwd": {
+            "type": "string",
+            "description": "工作目录，默认为当前工作目录"
+          },
+          "inline_eval": {
+            "type": "boolean",
+            "description": "不允许使用除非明确要求"
+          }
+        }
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+            "name": "file_read",
+            "description": "读取文件内容。建议在修改文件前先读取，以确保获取最新的上下文和行号。支持分页读取或关键字搜索",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "文件相对或绝对路径"
+                    },
+                    "start": {
+                        "type": "integer",
+                        "description": "起始行号（从 1 开始）"
+                    },
+                    "count": {
+                        "type": "integer",
+                        "description": "读取的行数",
+                        "default": 200
+                    },
+                    "keyword": {
+                        "type": "string",
+                        "description": "可选：忽略大小写的子串搜索，返回首个匹配周边内容，而非全部匹配"
+                    },
+                    "show_linenos": {
+                        "type": "boolean",
+                        "description": "是否显示行号，建议开启以辅助 file_patch 定位",
+                        "default": true
+                    },
+                    "version_mode": {
+                        "type": "string",
+                        "enum": [
+                            "legacy",
+                            "full",
+                            "refresh"
+                        ],
+                        "default": "legacy",
+                        "description": "Opt-in whole UTF-8 file snapshot/refresh. Omit paging, keyword and show_linenos. Legacy default unchanged. Bounded; errors require full recovery."
+                    },
+                    "baseline": {
+                        "type": "object",
+                        "description": "For refresh only: caller-owned exact complete text and version from full read or verified diff reconstruction. Never infer from disk cache/history. Missing/cropped baseline returns full.",
+                        "properties": {
+                            "text": {
+                                "type": "string"
+                            },
+                            "version": {
+                                "type": "object"
+                            }
+                        },
+                        "required": [
+                            "text",
+                            "version"
+                        ]
+                    },
+                    "selection": {
+                        "type": "object",
+                        "description": "Opt-in structural read. Omit legacy paging/version_mode/baseline. Returns complete selected units, NOT task completeness. Expand radius/parent pointer before full recovery. UTF-8 regular files <=2 MiB. Oversized selections fail, never clip.",
+                        "properties": {
+                            "kind": {
+                                "type": "string",
+                                "enum": [
+                                    "json",
+                                    "lines",
+                                    "paragraph",
+                                    "section"
+                                ]
+                            },
+                            "pointer": {
+                                "type": "string",
+                                "description": "JSON Pointer; empty selects root."
+                            },
+                            "start": {
+                                "type": "integer",
+                                "minimum": 1
+                            },
+                            "end": {
+                                "type": "integer",
+                                "minimum": 1
+                            },
+                            "line": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "description": "Anchor line for paragraph/Markdown heading chunks."
+                            },
+                            "radius": {
+                                "type": "integer",
+                                "minimum": 0,
+                                "maximum": 100,
+                                "default": 0
+                            },
+                            "seen": {
+                                "type": "array",
+                                "description": "Caller-owned inclusive ranges already read, requires matching expected_version; accumulate ranges across reads.",
+                                "items": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "integer"
+                                    },
+                                    "minItems": 2,
+                                    "maxItems": 2
+                                }
+                            }
+                        },
+                        "required": [
+                            "kind"
+                        ]
+                    },
+                    "expected_version": {
+                        "type": "object",
+                        "description": "Exact version object from prior selection. Mismatch fails; discard prior seen ranges."
+                    }
+                }
+            }
+        }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "file_patch",
+      "description": "精细化局部文件修改。在文件中寻找唯一的 old_content 块并替换为 new_content。要求 old_content 必须在文件中唯一存在，且空格、缩进、换行必须与原文件完全一致。如果匹配失败，请使用 file_read 重新确认文件内容",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "文件路径"
+          },
+          "old_content": {
+            "type": "string",
+            "description": "文件中需要被替换的原始文本块（需确保唯一性）"
+          },
+          "new_content": {
+            "type": "string",
+            "description": "替换后的新文本内容。支持 {{file:路径:起始行:结束行}} 语法引用文件内容，写入前自动展开"
+          }
+        }
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "file_write",
+      "description": "用于文件的新建、全量覆盖或追加写入。对于精细的代码修改，应优先使用 file_patch。写入内容支持 {{file:路径:起始行:结束行}} 语法引用文件片段，写入前自动展开",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "文件路径"
+          },
+          "content": {
+            "type": "string"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "overwrite",
+              "append",
+              "prepend"
+            ],
+            "description": "写入模式覆盖、追加或在开头追加",
+            "default": "overwrite"
+          }
+        }
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "web_scan",
+      "description": "获取当前页面的简化HTML内容和标签页列表。会移除隐藏/浮动/被遮盖的元素。切换页面后一般应先调用查看",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "tabs_only": {
+            "type": "boolean",
+            "description": "仅返回标签页列表和当前标签信息，不获取HTML内容"
+          },
+          "switch_tab_id": {
+            "type": "string",
+            "description": "可选的标签页 ID。如果提供，系统将在扫描前切换到该标签页"
+          },
+          "text_only": {
+            "type": "boolean",
+            "description": "只要纯文本不要HTML"
+          }
+        }
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "web_execute_js",
+      "description": "浏览器工具，基于 Reflex 执行层。浏览交互默认使用 reflex_steps：白名单语义步骤批处理（click/type/press/read/observe/verify/wait/turbo/shot），通过固定内部 CDP/JS 模板执行，绝不执行调用方 JS。reflex_steps 必须显式提供 switch_tab_id，指定在线 ext_ws 标签（无默认会话回退；目标标签不在线时明确报错、不回退）。可先用 web_scan tabs_only=true 获取 tab id。reflex_steps 与 script/new_tab_url 互斥。script 仅在 reflex_steps 无法表达的复杂操作（任意 JS）时作为逃生通道显式使用，不作默认；使用 script 时建议以正文 ```javascript 代码块形式，以免转义。设置 new_tab_url（仍用于开页）可通过扩展桥新建后台标签打开带主机名的完整 http(s) URL，不附加/不指向任何已有标签（与 reflex_steps 互斥；设置时忽略 script）。支持 Multi-call，用不同 switch_tab_id 并行操作多标签页。准确操作以减少 web_scan 调用。close_tab_id 仅关闭本进程经 new_tab_url 创建的后台标签（进程内登记，fail-closed：未登记的 id 直接拒绝、不发送任何命令）；与 reflex_steps/script/new_tab_url 互斥。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "new_tab_url": {
+            "type": "string",
+            "description": "[可选] 带主机名的完整 http(s) URL（例如 https://example.com/）。仅校验 http/https 协议和主机名是否存在。通过扩展 tabs.create 命令新建后台标签，不附加、不切换任何已有标签；设置时忽略 script"
+          },
+          "close_tab_id": {
+            "type": "string",
+            "description": "[可选，与 reflex_steps/script/new_tab_url 互斥] new_tab_url 返回的数字 tab id。仅关闭本进程经 new_tab_url 创建的后台标签（进程内登记，fail-closed：未登记的 id 直接拒绝、不发送任何命令），随后经 CDP 探针核验精确消失（Page.close + Runtime.evaluate 'No tab with id' 是唯一消失证据）。绝不触碰 exp_* 或任何未登记标签"
+          },
+          "script": {
+            "type": "string",
+            "description": "[Optional] JS代码或路径。为免转义建议留空，改用正文代码块（与此参数互斥）"
+          },
+          "save_to_file": {
+            "type": "string",
+            "description": "结果存文件，适合返回值较长时"
+          },
+          "no_monitor": {
+            "type": "boolean",
+            "description": "跳过页面变更监控，省2-3秒。仅在纯读取信息时设置，页面操作时不要设置"
+          },
+          "switch_tab_id": {
+            "type": "string",
+            "description": "可选的标签页 ID，切换到该标签页执行；使用 reflex_steps 时必须显式提供"
+          },
+          "reflex_steps": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            },
+            "description": "[与 script/new_tab_url 互斥] Reflex 白名单步骤批处理：通过固定内部 CDP/JS 模板在显式 switch_tab_id 指定的在线 ext_ws 标签执行（禁止默认会话回退，不执行调用方 JS）。步骤格式 {action,params?,pre?,post?}：click{selector}（selector 必须唯一命中一个元素且未禁用，否则明确报错；先 scrollIntoView 再可信 CDP 鼠标；中心须在视口内且命中测试未被遮挡，否则明确报错）；type{selector,text}（selector 必须唯一命中一个可编辑且未禁用/只读元素；text 必填非空且<=500字符；可信 CDP 点击+insertText）；press{key}（key ∈ Enter/Tab/Escape/Backspace/Delete/ArrowUp/ArrowDown/ArrowLeft/ArrowRight/Space，无 selector；可信 CDP Input.dispatchKeyEvent rawKeyDown+keyDown(+text)+keyUp，绝不用页面内合成 KeyboardEvent；Enter 带 text 回车符 CR，Space 为 key=' '/text=' '；结果含 active_element 焦点证据）；read{selector}（selector 必须唯一命中一个元素；textContent trim<=2000，含显式 truncated 标记；缺失或歧义明确报错）；observe{}（url/title/ready/text<=4000/events:页内收集器在本批次记录的事件名字符串数组，无事件为空数组）；verify{condition}；wait{type:'selector'|'text'|'url_contains'|'event',value,timeout_ms? 严格整数 1..30000 默认5000}（type 'event' 已支持：页内收集器记录到 name===value 的事件即通过；等待超时明确失败；value 必填非空）；turbo{ops:[{op:'click'|'set_text'|'get_text',selector,text?}] 1..16 项，页面内合成事件非可信 CDP；每个 selector 必须唯一命中一个元素（缺失/歧义明确报错）；click 拒绝禁用元素；set_text 必须提供 text 键（可为空串）且目标须为可编辑、未禁用、非只读的 input/textarea/contenteditable；get_text 拒绝缺失/歧义并返回<=2000 及显式 truncated 标记；未知 op 明确报错}；{action:'shot',params:{}} viewport-only 截图，走固定 CDP Page.captureScreenshot 模板（绝不发送 captureBeyondViewport/full_page）；服务端每次调用生成 per-run 证据 id（R<HHMMSS>-<6hex>，调用方不可传入），PNG 保存至 temp/reflex_evidence/<run_id>/shots/ 并追加 temp/reflex_evidence/<run_id>/evidence.jsonl；返回 {shot:true, path, bytes, width, height, ms, full_page:false}，顶层另含 run_id 与 shots 列表 [{seq,path,bytes,width,height,ms,error?}]；结果中绝不含 base64；任何捕获/解码/校验/落盘失败均使该步骤明确失败（首败即停）。condition={type:'text_contains'|'text_not_contains'|'element_exists'|'element_missing'|'url_contains'|'event_fired',value}（value 必填非空且<=500字符；type 'event_fired' 已支持：value 为事件名，页内收集器已记录即 ok）。上限32步；selector<=300字符（非空白）；text<=500字符（type 的 text 必填非空）；未知 action/键/参数在任何执行前拒绝；navigate 禁止。首个失败步骤即停（verify ok=false 算失败）；任一步后检测到导航也立即停：同源=>status 'stopped'，跨 origin=>status 'error'（剩余步骤不执行，需在新页面重新调用）。返回 {status:'success'|'failed'|'stopped'|'error', mode:'reflex_steps', tab_id, origin, steps_total, steps_completed, stopped_at, stop_reason, steps:[...], error?}；外层 status 不掩盖失败。"
+          },
+          "nav_policy": {
+            "type": "string",
+            "enum": ["halt", "continue"],
+            "default": "halt",
+            "description": "[可选，仅与 reflex_steps 同用] 批次在步骤后检测到导航时的策略。'halt'(默认)：行为不变——同源导航=>status 'stopped'（stop_reason 'navigation'），跨 origin=>status 'error'（stop_reason 'cross_origin_navigation'），剩余步骤不执行；需在新页面重新调用。'continue'：同源导航不停批——运行器确认【新文档】就绪（截止约3秒；无法确认=>停批，绝不把旧页面当作新页面），重置页面基线（url/origin/timeOrigin），重新注入焦点仿真+事件收集器，在该步骤记录 navigation:'continued'，并在【新页面】上继续执行剩余步骤；跨 origin 导航即使 continue 也立即报错（status 'error'，stop_reason 'cross_origin_navigation'）；step_failed/probe_failed 行为不变。非法值在任何执行前拒绝（status 'error'）。"
+          }
+        }
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "update_working_checkpoint",
+      "description": "短期工作便签，每轮自动注入上下文，防长任务信息丢失。前中期调用，非结束时。何时调用：(1)任务开始读SOP后，存用户需求和关键约束/参数（简单1-2步任务除外）；(2)子任务切换或上下文即将被冲刷前；(3)多次重试失败后，重读SOP并必须调用存储新发现；(4)切换新任务时更新内容，清旧进度但保留仍有效的约束。\n\n何时不调用：简单任务（1-2步且无严重约束）、任务已完成时（应当用长期结算工具）",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "key_info": {
+            "type": "string",
+            "description": "替换当前便签（<200 tokens）。增量更新：先回顾现有内容，保留仍有效的，再增删改。采用以下精简结构（空节可省）：\n## 目标 — 当前任务一句话\n## 需求与约束 — 用户需求、约束、要避的坑、关键参数、精确文件路径\n## 进度 — 已完成：/ 进行中：/ 阻塞：\n## 决策 — 已定决策及理由\n## 下一步 — 下一个具体动作\n只存值得延续的非显然状态。不存：临时信息、显而易见的上下文、用户已换全新任务时的旧任务信息。宁多更新不丢关键"
+          },
+          "related_sop": {
+            "type": "string",
+            "description": "相关sop名称，可以多个，必要时需要再读"
+          }
+        }
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "ask_user",
+      "description": "当需要用户决策、提供额外信息或遇到无法自动解决的阻碍时，调用此工具中断任务并提问。多题时应一次调用",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "question": {
+            "type": "string",
+            "description": "多题时每题*独占*一行（带选项）"
+          },
+          "candidates": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "仅单题时可用。多题时留空"
+          }
+        }
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "start_long_term_update",
+      "description": "准备开始提炼记忆。发现值得长期记忆的信息（环境事实/用户偏好/避坑经验）时调用此工具。已记忆更新或在自主流程内时无需调用。超15轮完成的任务必须调用以沉淀经验",
+      "parameters": {
+        "type": "object",
+        "properties": {}
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "load_procedure",
+      "description": "Explicitly select and read a complete UTF-8 procedure. Does not remove safety rules. On incomplete/error use stated recovery; never assume fully loaded.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "Explicit procedure file path"
+          }
+        },
+        "required": [
+          "path"
+        ]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "collect_file",
+      "description": "Explicit opt-in deterministic local byte-page aggregation, no execution/approval/polling. Complete result is UTF-8 or base64 with SHA256. Cumulative read, step and JSON output budgets; errors return no partial body and require restart. Stat checks are not atomic. EOF does not imply original process success.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "Explicit regular file path"
+          },
+          "page_bytes": {
+            "type": "integer",
+            "description": "Positive cumulative limit (page_bytes is per page); default 4096"
+          },
+          "max_steps": {
+            "type": "integer",
+            "description": "Positive cumulative limit (page_bytes is per page); default 64"
+          },
+          "max_read_bytes": {
+            "type": "integer",
+            "description": "Positive cumulative limit (page_bytes is per page); default 256000"
+          },
+          "max_output_chars": {
+            "type": "integer",
+            "description": "Positive cumulative limit (page_bytes is per page); default 15000"
+          },
+          "timeout_seconds": {
+            "type": "number",
+            "description": "Cooperative deadline between local reads, default 5, maximum 30 seconds; cannot interrupt OS I/O"
+          }
+        },
+        "required": [
+          "path"
+        ]
+      }
+    }
   }
 ]

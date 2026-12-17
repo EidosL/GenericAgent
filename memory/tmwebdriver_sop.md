@@ -7,6 +7,10 @@
 ## 通用特性
 - ⚠web_execute_js里使用`await`时需**显式`return`**才能拿到返回值（底层async包裹，不写return则返回null）
 - ✅web_scan自动穿透同源iframe；跨域iframe需CDP或postMessage（见下方章节）
+- ⚠直接调TMWebDriver.execute_js多tab场景必传session_id=自家tab id；漏传会fallback到默认tab（用户当前tab）→CDP冲突+操作污染（实证2026-12）
+- 真实浏览器同题A/B harness: temp/projects/ab_live_chrome/ab_chrome_live.py（--preflight只读/--live跑；ST双进程+score_live判定+双份evidence+关tab验证）
+- 新建tab: 桥`{"cmd":"tabs","method":"create","url":...}`(返回id)；桥无tabs.close，关tab用桥`{"cmd":"cdp","tabId":X,"method":"Page.close"}`，以tabs列表消失验证
+- ⚠file://页被isScriptable(仅/^https?:/)滤出：不出现在tabs列表且content script不注入，web工具无法操作→自制本地页须起127.0.0.1 http.server托管
 
 ## 限制(isTrusted)
 - JS事件`isTrusted=false`，敏感操作（如文件上传/部分按钮）可能被拦截；这类场景首选**CDP桥**
@@ -40,6 +44,7 @@ fetch('PDF_URL').then(r=>r.blob()).then(b=>{
 ## Chrome后台标签节流
 - 后台标签中`setTimeout`被Chrome intensive throttling延迟到≥1min/次，扩展脚本中避免依赖setTimeout轮询
 - 某些SPA页面需CDP `Page.bringToFront`切到前台才会加载数据
+- hidden标签(visibilityState=hidden)中rAF完全冻结不触发(已验证): rAF调度的渲染不落地, DOM断言必假阴性。短时e2e绕过: 注入window.requestAnimationFrame=setTimeout(cb,16)垫片(setTimeout短期不受节流); 若模块闭包持有stale rafId阻塞再调度, 需hash往返重建页面(新闭包rafId=0)
 
 ## CDP桥(tmwd_cdp_bridge扩展) ⭐首选
 扩展路径：`assets/tmwd_cdp_bridge/`(需安装，含debugger权限)

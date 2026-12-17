@@ -637,6 +637,22 @@ def start_temp_monitor(driver):
     try: driver.execute_js(temp_monitor_js)
     except: pass
 
+def _exec_js_maybe_skip_grace(driver, js):
+    # Internal read-only RPC fast path: TMWebDriver.execute_js(skip_new_tab_grace=True) tells the
+    # extension bridge (background.js handleWsExec) to skip the fixed 200ms newTab grace period and
+    # the per-tab chrome.tabs.get collection. Only pure-DOM-read RPCs (baseline / visible-settle /
+    # optHTML / stopStrMonitor collect) use this; action RPCs keep the full grace so target=_blank
+    # clicks are still reported. Duck-typed via signature inspection: stubs or drivers w/o the kwarg
+    # fall back to the plain call, so their behavior is unchanged.
+    try:
+        import inspect
+        if 'skip_new_tab_grace' in inspect.signature(driver.execute_js).parameters:
+            return driver.execute_js(js, skip_new_tab_grace=True)
+    except Exception:
+        pass
+    return driver.execute_js(js)
+
+
 def get_temp_texts(driver):  
     js = """function stopStrMonitor() {  
         if (!window._tm) return [];  
@@ -654,14 +670,14 @@ def get_temp_texts(driver):
         }  
         stopStrMonitor();  
     """  
-    try: return list(set(driver.execute_js(js).get('data', [])))
+    try: return list(set(_exec_js_maybe_skip_grace(driver, js).get('data', [])))
     except Exception as e: 
         print(e)
         return []
     
 import time, re, os
 def get_main_block(driver, extra_js="", text_only=False): 
-    page = driver.execute_js(f"{extra_js}\n{js_optHTML}\nreturn optHTML({str(text_only).lower()});").get('data', '')
+    page = _exec_js_maybe_skip_grace(driver, f"{extra_js}\n{js_optHTML}\nreturn optHTML({str(text_only).lower()});").get('data', '')
     if text_only:
         page = re.sub(r' {2,}', ' ', page)           # 连续空格→单空格
         page = re.sub(r'^ +', '', page, flags=re.M)   # 去行首空格
@@ -817,11 +833,181 @@ def smart_truncate(soup, budget, _depth=0):
         else: cut(c, new_keep)
     return soup
 
+def _wej_finalize_html(page):
+    # Round-1 fast-collect helper. Mirrors get_html's Python-side finalize
+    # (optimize_html_for_tokens + iframe-div->iframe + str) so MEGA2's captured
+    # h1 is processed identically to the legacy get_html path. Pure Python; no RPC.
+    soup = optimize_html_for_tokens(page)
+    for div in soup.select('div[data-tag="iframe"]'):
+        div.name = 'iframe'; del div['data-tag']
+    return str(soup)
+
+
+def _wej_build_mega2():
+    # Round-1 fast-collect: capture transients (stopStrMonitor) AND the post-action
+    # page snapshot (optHTML(false)) in a SINGLE execute_js RPC, replacing the legacy
+    # get_temp_texts (RPC3) + get_html's optHTML JS (RPC4-JS). stopStrMonitor body is
+    # verbatim from get_temp_texts; optHTML comes from js_optHTML (same concatenation
+    # get_main_block uses). The final line starts with 'return', so background.js
+    # routes it through the AsyncFunction channel and the whole object is serialized.
+    # Returns the JS source string. Raises nothing; callers guard with try/except.
+    return (
+        "function stopStrMonitor() {\n"
+        "    if (!window._tm) return [];\n"
+        "    clearInterval(window._tm.id);\n"
+        "    const final = window._tm.extract();\n"
+        "    const newlySeen = [...window._tm.all].filter(t => !window._tm.init.has(t));\n"
+        "    let result;\n"
+        "    if (newlySeen.length < 8) {\n"
+        "        result = newlySeen;\n"
+        "    } else {\n"
+        "        result = newlySeen.filter(t => !final.has(t));\n"
+        "    }\n"
+        "    delete window._tm;\n"
+        "    return result;\n"
+        "}\n"
+        + js_optHTML + "\n"
+        + "let __wejTr = stopStrMonitor();\n"
+        + "let __wejH1 = optHTML(false);\n"
+        + "return {__wejTr: __wejTr, __wejH1: __wejH1};"
+    )
+
+
+# === Round-4: visible-tab adaptive settle + baseline visibility ===
+# Module-level tunables for the in-page settle (consumed by _wej_build_settle_collect).
+_WEJ_SETTLE_CAP_MS = 1000     # hard deadline; never exceed the legacy sleep(1) window
+_WEJ_SETTLE_QUIET_MS = 300    # settle once the DOM has been quiet this long
+
+
+def _wej_baseline(driver):
+    # Round-4 baseline: ONE execute_js RPC capturing BOTH the pre-action snapshot
+    # (optHTML(false), with temp_monitor_js prepended exactly as get_main_block does) AND
+    # document.hidden. The optHTML(false) finalize is byte-identical to get_html's
+    # cutlist=False path (get_main_block -> _wej_finalize_html), so last_html is unchanged;
+    # __vis lets execute_js_rich pick visible-settle vs hidden-legacy BEFORE sleep(1).
+    # Returns (last_html, visibility). visibility is True/False from document.hidden, or
+    # None if the page did not report a boolean. Raises on RPC/shape failure; the caller
+    # falls back to the legacy get_html baseline (which leaves visibility None).
+    js = (temp_monitor_js + "\n" + js_optHTML + "\n"
+          + "return {__h1: optHTML(false), __vis: document.hidden};")
+    resp = _exec_js_maybe_skip_grace(driver, js)
+    d = resp.get('data') if isinstance(resp, dict) else None
+    if not (isinstance(d, dict) and '__h1' in d):
+        raise ValueError('baseline shape unexpected: %r' % (type(d).__name__,))
+    vis = d.get('__vis')
+    visibility = vis if isinstance(vis, bool) else None
+    return _wej_finalize_html(d.get('__h1') or ''), visibility
+
+
+def _wej_settle_js():
+    # In-page DOM settle as a Promise: MutationObserver + interval + deadline, mirroring the
+    # _RS_WAIT_JS pattern in ga.py (observer + periodic check + hard timeout). Resolves
+    # {settled, waited_ms, mutations} once the DOM has been quiet for quietMs (no mutations
+    # since the last one), or at the capMs deadline -- whichever comes first. Never rejects;
+    # always resolves so the collect that follows in the same RPC always runs.
+    return (
+        "function _wejSettle(capMs, quietMs) {\n"
+        "  return new Promise((resolve) => {\n"
+        "    const t0 = Date.now();\n"
+        "    let mutations = 0, last = t0, done = false, mo = null, iv = null, to = null;\n"
+        "    const finish = (settled) => {\n"
+        "      if (done) return; done = true;\n"
+        "      try { if (mo) mo.disconnect(); } catch (e) {}\n"
+        "      try { if (iv) clearInterval(iv); } catch (e) {}\n"
+        "      try { if (to) clearTimeout(to); } catch (e) {}\n"
+        "      resolve({ settled: settled, waited_ms: Date.now() - t0, mutations: mutations });\n"
+        "    };\n"
+        "    try {\n"
+        "      mo = new MutationObserver(() => { mutations++; last = Date.now(); });\n"
+        "      mo.observe(document.documentElement, { childList: true, subtree: true, characterData: true, attributes: true });\n"
+        "    } catch (e) {}\n"
+        "    iv = setInterval(() => { if (Date.now() - last >= quietMs) finish(true); }, 50);\n"
+        "    to = setTimeout(() => finish(false), capMs);\n"
+        "  });\n"
+        "}"
+    )
+
+
+def _wej_build_settle_collect(cap_ms=None, quiet_ms=None):
+    # Round-4 visible-tab settle+collect JS. Same collect body as _wej_build_mega2
+    # (stopStrMonitor + optHTML(false) + return {__wejTr,__wejH1}) but PREPENDS an awaited
+    # in-page settle (_wejSettle, cap<=_WEJ_SETTLE_CAP_MS). ONE RPC replaces the blind
+    # sleep(1) + separate MEGA2 RPC for VISIBLE tabs. The final line starts with 'return' ->
+    # background.js AsyncFunction channel -> top-level await works (bridge awaits promises,
+    # verified empirically). Returns the JS source string; raises nothing.
+    if cap_ms is None: cap_ms = _WEJ_SETTLE_CAP_MS
+    if quiet_ms is None: quiet_ms = _WEJ_SETTLE_QUIET_MS
+    return (
+        "function stopStrMonitor() {\n"
+        "    if (!window._tm) return [];\n"
+        "    clearInterval(window._tm.id);\n"
+        "    const final = window._tm.extract();\n"
+        "    const newlySeen = [...window._tm.all].filter(t => !window._tm.init.has(t));\n"
+        "    let result;\n"
+        "    if (newlySeen.length < 8) {\n"
+        "        result = newlySeen;\n"
+        "    } else {\n"
+        "        result = newlySeen.filter(t => !final.has(t));\n"
+        "    }\n"
+        "    delete window._tm;\n"
+        "    return result;\n"
+        "}\n"
+        + js_optHTML + "\n"
+        + _wej_settle_js() + "\n"
+        + "const __settle = await _wejSettle(%d, %d);\n" % (int(cap_ms), int(quiet_ms))
+        + "let __wejTr = stopStrMonitor();\n"
+        + "let __wejH1 = optHTML(false);\n"
+        + "return {__wejTr: __wejTr, __wejH1: __wejH1, __settle: __settle};"
+    )
+
+
+def _wej_visible_settle(driver, last_html, rr, newTabs, cap_ms=None, quiet_ms=None):
+    # Round-4 visible-tab fast path. ONE execute_js RPC: in-page settle (MutationObserver
+    # quiet-period, cap<=1000ms) THEN collect transients + post-action HTML (same body as
+    # MEGA2). Replaces the blind sleep(1) + MEGA2 for VISIBLE tabs; same RPC count, no probe.
+    # Populates rr['transients']/rr['diff'] (plus rr['settle'] telemetry) and returns rr on
+    # success; returns None on ANY failure so the caller falls through to the exact legacy
+    # sleep(1)+MEGA2 path (zero regression on failure). last_html None -> None immediately.
+    if last_html is None:
+        return None
+    try:
+        js = _wej_build_settle_collect(cap_ms=cap_ms, quiet_ms=quiet_ms)
+        resp = _exec_js_maybe_skip_grace(driver, js)
+        d = resp.get('data') if isinstance(resp, dict) else None
+        if not (isinstance(d, dict) and '__wejTr' in d and '__wejH1' in d):
+            return None
+        _tr = list(set(d.get('__wejTr') or []))
+        _cur = _wej_finalize_html(d.get('__wejH1') or '')
+        diff_data = find_changed_elements(last_html, _cur)
+        change_count = diff_data.get('changed', 0)
+        top_change = diff_data.get('top_change', '')
+        diff_summary = f"DOM变化量: {change_count}"
+        if top_change: diff_summary += f"\n最显著变化:\n{top_change}"
+        if change_count == 0 and not _tr and len(newTabs) == 0:
+            diff_summary += " (页面无变化)"
+            rr['suggestion'] = "页面无明显变化"
+        rr['transients'] = _tr
+        rr['diff'] = diff_summary
+        if isinstance(d.get('__settle'), dict):
+            rr['settle'] = d['__settle']
+        return rr
+    except Exception:
+        return None
+
+
 def execute_js_rich(script, driver, no_monitor=False):
-    last_html = None
+    last_html = None; visibility = None
     if not no_monitor:
-        try: last_html = get_html(driver, cutlist=False, extra_js=temp_monitor_js, maxchars=9999999)
-        except: pass
+        # Round-4: the baseline RPC also returns document.hidden (__vis) so the Python side
+        # can choose visible-settle vs hidden-legacy BEFORE the blind sleep(1). _wej_baseline
+        # mirrors get_html's cutlist=False finalize exactly (last_html byte-identical). In the
+        # stub-test env _wej_baseline is undefined -> NameError -> except -> legacy get_html
+        # fallback -> visibility stays None -> legacy sleep(1) path (receipt test sleeps==[1]).
+        try:
+            last_html, visibility = _wej_baseline(driver)
+        except Exception:
+            try: last_html = get_html(driver, cutlist=False, extra_js=temp_monitor_js, maxchars=9999999)
+            except: pass
     result = None;  error_msg = None;  reloaded = False; newTabs = []
     before_sids = set(driver.get_session_dict().keys()); response = {}
     try:
@@ -829,17 +1015,25 @@ def execute_js_rich(script, driver, no_monitor=False):
         response = driver.execute_js(script)
         result = response['data'] if 'data' in response else response.get('result')
         if response.get('closed', 0) == 1: reloaded = True
-        time.sleep(1) 
+        # Round-1: the settle is a fixed blind sleep(1) that runs after the no_monitor
+        # early-return below. No in-page probe is issued on this default path (a probe
+        # RPC is wasted on hidden tabs); see the sleep(1) note before the collect.
     except Exception as e:
         error = e.args[0] if e.args else str(e)
         if isinstance(error, dict): error.pop('stack', None)
         error_msg = str(error)
         print(f"Error: {error_msg}")
+    # Legacy status describes the wrapper, not whether the intended action succeeded.
+    execution_status = ('failed' if error_msg is not None else
+                        'result_received' if 'data' in response else 'unverifiable')
     rr = {
-        "status": "failed" if error_msg else "success",
+        "status": "failed" if error_msg is not None else "success",
+        "execution_status": execution_status,
         "js_return": result,
         "tab_id": driver.default_session_id
-    }  
+    }
+    if execution_status == 'unverifiable':
+        rr['execution_note'] = "未收到脚本执行结果；不能据此确认动作成功，请先检查页面状态，避免盲目重试。"
     if reloaded: rr['reloaded'] = reloaded
     if response.get('newTabs'): rr['newTabs'] = response['newTabs']
     else:
@@ -849,8 +1043,58 @@ def execute_js_rich(script, driver, no_monitor=False):
             newTabs = [{'id': k, 'url': v} for k, v in new_sids.items()]
             rr['newTabs'] = newTabs
             rr['suggestion'] = "页面已刷新，以上新标签页在执行期间连接。"
-    if error_msg: rr['error'] = error_msg
+    if error_msg is not None: rr['error'] = error_msg
     if no_monitor: return rr
+    # Round-4 visible-tab fast path: when the baseline reported the tab is VISIBLE
+    # (document.hidden === False) and no reload/newTabs invalidated the baseline, replace the
+    # blind sleep(1) + separate MEGA2 collect with ONE settle+collect RPC (in-page
+    # MutationObserver quiet-period settle, cap<=1000ms, then stopStrMonitor+optHTML). Same RPC
+    # count as MEGA2, no probe RPC. Any failure returns None -> falls through to the exact
+    # legacy sleep(1)+MEGA2 below. Hidden/unknown visibility (None/True) keeps the legacy path
+    # untouched (zero regression; hidden timer clamp makes an in-page settle overshoot).
+    if visibility is False and not reloaded and not rr.get('newTabs') and last_html is not None:
+        _vis_rr = _wej_visible_settle(driver, last_html, rr, newTabs)
+        if _vis_rr is not None:
+            return _vis_rr
+    # Round-1 settle: a single blind sleep(1) before the collect. The default (monitor)
+    # path carries NO in-page probe RPC. On a hidden (background) tab Chrome clamps
+    # timers to ~1Hz, so an in-page adaptive settle overshoots and its probe RPC is
+    # pure waste (~300ms measured on a hidden tab); a fixed sleep(1) gives identical
+    # timing on hidden AND visible tabs with zero extra RPC. Round-2's MEGA3 adaptive
+    # settle is reverted (see temp/wej_findings.md). MEGA2/legacy collect below unchanged.
+    time.sleep(1)
+    # === Round-1 fast collect (MEGA-lite) ===
+    # Merge stopStrMonitor (transients) + optHTML(false) (post-action page H1) into a
+    # SINGLE execute_js RPC, replacing legacy get_temp_texts (RPC3) + get_html's optHTML
+    # JS (RPC4-JS). Guarded so ANY build/shape/runtime failure falls through to the exact
+    # legacy collect below. In the stub-test env _wej_build_mega2 is undefined -> NameError
+    # -> _mega2 None -> legacy path runs unchanged. The sleep(1) above is untouched.
+    _mega2 = None
+    try:
+        _mega2 = _wej_build_mega2()
+    except Exception:
+        _mega2 = None
+    if _mega2 is not None and not reloaded and len(newTabs) == 0 and last_html is not None:
+        try:
+            _resp2 = _exec_js_maybe_skip_grace(driver, _mega2)
+            _d2 = _resp2.get('data') if isinstance(_resp2, dict) else None
+            if isinstance(_d2, dict) and '__wejTr' in _d2 and '__wejH1' in _d2:
+                _tr = list(set(_d2.get('__wejTr') or []))
+                _cur = _wej_finalize_html(_d2.get('__wejH1') or '')
+                diff_data = find_changed_elements(last_html, _cur)
+                change_count = diff_data.get('changed', 0)
+                top_change = diff_data.get('top_change', '')
+                diff_summary = f"DOM变化量: {change_count}"
+                if top_change: diff_summary += f"\n最显著变化:\n{top_change}"
+                if change_count == 0 and not _tr and len(newTabs) == 0:
+                    diff_summary += " (页面无变化)"
+                    rr['suggestion'] = "页面无明显变化"
+                rr['transients'] = _tr
+                rr['diff'] = diff_summary
+                return rr
+        except Exception:
+            pass
+    # === Legacy collect (exact current behavior; also the stub-test fallback) ===
     if not reloaded:
         try: rr['transients'] = get_temp_texts(driver)
         except: rr['transients'] = []

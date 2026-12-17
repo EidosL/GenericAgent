@@ -317,12 +317,20 @@ async function handleWsExec(data) {
       }
     }
     // Grace period for async tab creation (e.g. link click with target=_blank)
-    if (newTabIds.size === 0) await new Promise(r => setTimeout(r, 200));
-    chrome.tabs.onCreated.removeListener(onCreated);
-    // Get full info for captured new tabs
     const newTabs = [];
-    for (const id of newTabIds) {
-      try { const t = await chrome.tabs.get(id); newTabs.push({id: t.id, url: t.url, title: t.title}); } catch (_) {}
+    if (data.skipNewTabGrace) {
+      // Internal read-only RPC (baseline / collect optHTML / stopStrMonitor): skip the fixed
+      // 200ms grace and the per-tab chrome.tabs.get collection. These scripts are pure DOM
+      // reads and cannot create tabs; any new tab connection is still caught by the master's
+      // session-diff fallback in execute_js_rich. Action RPCs keep the full grace unchanged.
+      chrome.tabs.onCreated.removeListener(onCreated);
+    } else {
+      if (newTabIds.size === 0) await new Promise(r => setTimeout(r, 200));
+      chrome.tabs.onCreated.removeListener(onCreated);
+      // Get full info for captured new tabs
+      for (const id of newTabIds) {
+        try { const t = await chrome.tabs.get(id); newTabs.push({id: t.id, url: t.url, title: t.title}); } catch (_) {}
+      }
     }
     if (res?.ok) {
       ws.send(JSON.stringify({ type: 'result', id: data.id, result: res.data, newTabs }));

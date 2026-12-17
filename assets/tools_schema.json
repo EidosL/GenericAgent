@@ -1,72 +1,400 @@
 [
-  {"type": "function", "function": {
-    "name": "code_run",
-    "description": "Code executor. Prefer python. Multi-call OK, use script param. Reply code block is executed if no script arg; prefer for single call to avoid escaping. No hardcoding bulk data",
-    "parameters": {"type": "object", "properties": {
-      "script": {"type": "string", "description": "script"},
-      "type": {"type": "string", "enum": ["python", "powershell"], "description": "Code type", "default": "python"},
-      "timeout": {"type": "integer", "description": "in seconds", "default": 60},
-      "cwd": {"type": "string", "description": "Working directory, defaults to cwd"},
-      "inline_eval": {"type": "boolean", "description": "DO NOT USE except explicitly specified."}}}
-  }},
-  {"type": "function", "function": {
-    "name": "file_read",
-    "description": "Read file. Read before modify for latest context and line numbers",
-    "parameters": {"type": "object", "properties": {
-      "path": {"type": "string", "description": "Relative or absolute"},
-      "start": {"type": "integer", "description": "Start line number (1-based)"},
-      "count": {"type": "integer", "description": "Number of lines to read", "default": 200},
-      "show_linenos": {"type": "boolean", "description": "Show line numbers", "default": true}}}
-  }},
-  {"type": "function", "function": {
-    "name": "file_patch",
-    "description": "Replace unique old_content with new_content. Exact match required (whitespace/indentation). On failure, file_read to recheck",
-    "parameters": {"type": "object", "properties": {
-      "path": {"type": "string", "description": "File path"},
-      "old_content": {"type": "string", "description": "Original text block to replace (must be unique)"},
-      "new_content": {"type": "string", "description": "New content. Supports {{file:path:startLine:endLine}} to ref file lines, auto-expanded"}}}
-  }},
-  {"type": "function", "function": {
-    "name": "file_write",
-    "description": "Create/overwrite/append files. HUGE edits ONLY. Supports {{file:path:startLine:endLine}}, auto-expanded",
-    "parameters": {"type": "object", "properties": {
-      "path": {"type": "string", "description": "File path"},
-      "content": {"type": "string"},	
-      "mode": {"type": "string", "enum": ["overwrite", "append", "prepend"], "description": "Write mode", "default": "overwrite"}}}
-  }},
-  {"type": "function", "function": {
-    "name": "web_scan",
-    "description": "Get simplified HTML and tab list. Removes hidden/floating/covered elements. Call after switching pages",
-    "parameters": {"type": "object", "properties": {
-      "tabs_only": {"type": "boolean", "description": "Show tab list only, no HTML"},
-      "switch_tab_id": {"type": "string", "description": "[Optional] Tab ID to switch to"},
-      "text_only": {"type": "boolean", "description": "Plain text only, no HTML"}}}
-  }},
-  {"type": "function", "function": {
-    "name": "web_execute_js",
-    "description": "Execute JS. Multi-call OK with different switch_tab_id. No guessing. Act accurately to reduce web_scan calls. Execute JS in ```javascript blocks if no script arg, prefer to avoid escaping",
-    "parameters": {"type": "object", "properties": {
-      "script": {"type": "string", "description": "[Mutually exclusive] JS code or script path. NEVER use this param when use reply code block"},
-      "save_to_file": {"type": "string", "description": "file path; **only** for long result"},
-      "no_monitor": {"type": "boolean", "description": "Skip page change monitoring, saves 2-3s. Only for reads, not for page actions"},
-      "switch_tab_id": {"type": "string", "description": "[Optional] Tab ID to switch to before executing"}}}
-  }},
-  {"type": "function", "function": {
-    "name": "update_working_checkpoint",
-    "description": "Short-term working notepad (auto-injected each turn). Call early/mid task only when there is non-obvious state worth keeping. When: (1) after reading SOP — store needs & constraints (skip tasks <5 steps); (2) before subtask switch / context flush; (3) after repeated failures — re-read SOP and store new findings; (4) on new task — replace notepad, drop old progress, keep still-valid constraints.\n\nDon't call: tasks <5 steps, greetings, or when the task is done (use start_long_term_update instead).",
-    "parameters": {"type": "object", "properties": {
-      "key_info": {"type": "string", "description": "Replaces current notepad (<200 tokens). Incremental update: review existing, keep valid, add/remove/modify. Store: pitfalls, user requirements, key params/findings, file paths, progress, next steps. Don't store: ephemeral info, obvious context, old task info when user switched tasks. Prefer over-updating over losing key info"}}}
-  }},
-  {"type": "function", "function": {
-    "name": "ask_user",
-    "description": "Interrupt task to ask user when needing decisions, extra info, or facing unresolvable blockers. Multiple questions should in one call",
-    "parameters": {"type": "object", "properties": {
-      "question": {"type": "string", "description": "For multiple questions, one per line (contain candidates)"},
-      "candidates": {"type": "array", "items": {"type": "string"}, "description": "Optional quick-select choices for a single question only. Leave empty for multi-questions"}}}
-  }},
-  {"type": "function", "function": {
-    "name": "start_long_term_update",
-    "description": "After a long task completes, distill long-term memory. Call when discovering info worth remembering (env facts/user prefs/lessons learned). Skip if memory already updated or in autonomous flow. Must call when a task that took 15+ turns is completed.",
-    "parameters": {"type": "object", "properties": {}}}
+  {
+    "type": "function",
+    "function": {
+      "name": "code_run",
+      "description": "Code executor. Prefer python. Multi-call OK, use script param. Reply code block is executed if no script arg; prefer for single call to avoid escaping. No hardcoding bulk data",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "script": {
+            "type": "string",
+            "description": "script"
+          },
+          "type": {
+            "type": "string",
+            "enum": [
+              "python",
+              "powershell"
+            ],
+            "description": "Code type",
+            "default": "python"
+          },
+          "output_mode": {
+            "type": "string",
+            "enum": [
+              "legacy",
+              "narrow"
+            ],
+            "description": "Explicit narrow result: bounded summary, termination and raw archive recovery; default legacy. No inline_eval.",
+            "default": "legacy"
+          },
+          "timeout": {
+            "type": "integer",
+            "description": "in seconds",
+            "default": 60
+          },
+          "cwd": {
+            "type": "string",
+            "description": "Working directory, defaults to cwd"
+          },
+          "inline_eval": {
+            "type": "boolean",
+            "description": "DO NOT USE except explicitly specified."
+          }
+        }
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+            "name": "file_read",
+            "description": "Read file. Read before modify for latest context and line numbers",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Relative or absolute"
+                    },
+                    "start": {
+                        "type": "integer",
+                        "description": "Start line number (1-based)"
+                    },
+                    "count": {
+                        "type": "integer",
+                        "description": "Number of lines to read",
+                        "default": 200
+                    },
+                    "keyword": {
+                        "type": "string",
+                        "description": "Optional case-insensitive substring search; returns context around first match, not all matches"
+                    },
+                    "show_linenos": {
+                        "type": "boolean",
+                        "description": "Show line numbers",
+                        "default": true
+                    },
+                    "version_mode": {
+                        "type": "string",
+                        "enum": [
+                            "legacy",
+                            "full",
+                            "refresh"
+                        ],
+                        "default": "legacy",
+                        "description": "Opt-in whole UTF-8 file snapshot/refresh. Omit paging, keyword and show_linenos. Legacy default unchanged. Bounded; errors require full recovery."
+                    },
+                    "baseline": {
+                        "type": "object",
+                        "description": "For refresh only: caller-owned exact complete text and version from full read or verified diff reconstruction. Never infer from disk cache/history. Missing/cropped baseline returns full.",
+                        "properties": {
+                            "text": {
+                                "type": "string"
+                            },
+                            "version": {
+                                "type": "object"
+                            }
+                        },
+                        "required": [
+                            "text",
+                            "version"
+                        ]
+                    },
+                    "selection": {
+                        "type": "object",
+                        "description": "Opt-in structural read. Omit legacy paging/version_mode/baseline. Returns complete selected units, NOT task completeness. Expand radius/parent pointer before full recovery. UTF-8 regular files <=2 MiB. Oversized selections fail, never clip.",
+                        "properties": {
+                            "kind": {
+                                "type": "string",
+                                "enum": [
+                                    "json",
+                                    "lines",
+                                    "paragraph",
+                                    "section"
+                                ]
+                            },
+                            "pointer": {
+                                "type": "string",
+                                "description": "JSON Pointer; empty selects root."
+                            },
+                            "start": {
+                                "type": "integer",
+                                "minimum": 1
+                            },
+                            "end": {
+                                "type": "integer",
+                                "minimum": 1
+                            },
+                            "line": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "description": "Anchor line for paragraph/Markdown heading chunks."
+                            },
+                            "radius": {
+                                "type": "integer",
+                                "minimum": 0,
+                                "maximum": 100,
+                                "default": 0
+                            },
+                            "seen": {
+                                "type": "array",
+                                "description": "Caller-owned inclusive ranges already read, requires matching expected_version; accumulate ranges across reads.",
+                                "items": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "integer"
+                                    },
+                                    "minItems": 2,
+                                    "maxItems": 2
+                                }
+                            }
+                        },
+                        "required": [
+                            "kind"
+                        ]
+                    },
+                    "expected_version": {
+                        "type": "object",
+                        "description": "Exact version object from prior selection. Mismatch fails; discard prior seen ranges."
+                    }
+                }
+            }
+        }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "file_patch",
+      "description": "Replace unique old_content with new_content. Exact match required (whitespace/indentation). On failure, file_read to recheck",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "File path"
+          },
+          "old_content": {
+            "type": "string",
+            "description": "Original text block to replace (must be unique)"
+          },
+          "new_content": {
+            "type": "string",
+            "description": "New content. Supports {{file:path:startLine:endLine}} to ref file lines, auto-expanded"
+          }
+        }
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "file_write",
+      "description": "Create/overwrite/append files. HUGE edits ONLY. Supports {{file:path:startLine:endLine}}, auto-expanded",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "File path"
+          },
+          "content": {
+            "type": "string"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "overwrite",
+              "append",
+              "prepend"
+            ],
+            "description": "Write mode",
+            "default": "overwrite"
+          }
+        }
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "web_scan",
+      "description": "Get simplified HTML and tab list. Removes hidden/floating/covered elements. Call after switching pages",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "tabs_only": {
+            "type": "boolean",
+            "description": "Show tab list only, no HTML"
+          },
+          "switch_tab_id": {
+            "type": "string",
+            "description": "[Optional] Tab ID to switch to"
+          },
+          "text_only": {
+            "type": "boolean",
+            "description": "Plain text only, no HTML"
+          }
+        }
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "web_execute_js",
+      "description": "Browser tool on the Reflex execution layer. DEFAULT for browsing/interaction: pass reflex_steps — a batch of whitelisted semantic steps (click/type/press/read/observe/verify/wait/turbo/shot) executed via fixed internal CDP/JS templates; NO caller JS is evaluated. reflex_steps requires an EXPLICIT switch_tab_id naming an online ext_ws tab (no default-session fallback; if the target tab is not online it errors out explicitly instead of falling back). Get tab ids first with web_scan tabs_only=true. reflex_steps is mutually exclusive with script/new_tab_url. Use the script param ONLY as an escape hatch for complex operations reflex_steps cannot express (arbitrary JS), never as the default; when using script, prefer a ```javascript block in the reply to avoid escaping. Set new_tab_url (still used for opening pages) to create a new background tab for an absolute http(s) URL with a host via the extension bridge WITHOUT attaching to or targeting any existing tab (reflex_steps is mutually exclusive with it; script is ignored when new_tab_url is set). Multi-call OK with different switch_tab_id. Act accurately to reduce web_scan calls. close_tab_id closes ONLY background tabs this process created via new_tab_url (in-process registry, fail-closed: unregistered ids rejected without any command); mutually exclusive with reflex_steps/script/new_tab_url.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "new_tab_url": {
+            "type": "string",
+            "description": "[Optional] Absolute http(s) URL with a host (e.g. https://example.com/). Only scheme http/https and host presence are validated. Creates a new background tab via the extension tabs.create command without attaching to or switching any existing tab. When set, script is ignored."
+          },
+          "close_tab_id": {
+            "type": "string",
+            "description": "[Optional, mutually exclusive with reflex_steps/script/new_tab_url] Numeric tab id returned by new_tab_url. Closes ONLY background tabs this process created via new_tab_url (in-process registry, fail-closed: unregistered ids are rejected without sending any command), then verifies exact disappearance via CDP probe (Page.close + Runtime.evaluate 'No tab with id' is the only evidence of gone). Never touches exp_* links or any unregistered tab."
+          },
+          "script": {
+            "type": "string",
+            "description": "[Mutually exclusive] JS code or script path. NEVER use this param when use reply code block"
+          },
+          "save_to_file": {
+            "type": "string",
+            "description": "file path; **only** for long result"
+          },
+          "no_monitor": {
+            "type": "boolean",
+            "description": "Skip page change monitoring, saves 2-3s. Only for reads, not for page actions"
+          },
+          "switch_tab_id": {
+            "type": "string",
+            "description": "[Optional] Tab ID to switch to before executing. Required and explicit when reflex_steps is used"
+          },
+          "reflex_steps": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            },
+            "description": "[Mutually exclusive with script/new_tab_url] Reflex whitelisted step batch executed via fixed internal CDP/JS templates on the online ext_ws tab named by EXPLICIT switch_tab_id (no default-session fallback). Caller JS is never evaluated. Steps: {action:'click',params:{selector}} selector must resolve to exactly ONE element and it must not be disabled; scrollIntoView then trusted CDP mouse whose center must be in viewport and hit-test un-obscured else explicit error; {action:'type',params:{selector,text}} selector must resolve to exactly ONE editable non-disabled/non-readonly element; text is required and non-empty <=500 chars; trusted CDP mouse click + Input.insertText; {action:'press',params:{key}} key must be one of Enter/Tab/Escape/Backspace/Delete/ArrowUp/ArrowDown/ArrowLeft/ArrowRight/Space (no selector; trusted CDP Input.dispatchKeyEvent rawKeyDown+keyDown(+text)+keyUp — never page-side synthetic KeyboardEvent; Enter includes text carriage-return CR, Space uses key=' '/text=' '; result includes active_element focus evidence); {action:'read',params:{selector}} selector must resolve to exactly ONE element; textContent trim <=2000 with explicit truncated flag (missing or ambiguous element is an error); {action:'observe',params:{}} url/title/ready/text<=4000/events:array of event-name strings recorded by the page-side collector during this batch ([] if none); {action:'verify',params:{condition}}; {action:'wait',params:{type:'selector'|'text'|'url_contains'|'event',value,timeout_ms? strict integer 1..30000 default 5000}} (type 'event' is supported: resolves when the page-side collector has recorded an event whose name === value; wait timeout is an explicit failure; non-empty value required); {action:'turbo',params:{ops:[{op:'click'|'set_text'|'get_text',selector,text?}] 1..16 ops, page-side synthetic events not trusted CDP; every selector must resolve exactly one element (missing/ambiguous => explicit error); click rejects disabled; set_text REQUIRES text key (may be empty) and an editable non-disabled/non-readonly input/textarea/contenteditable; get_text rejects missing/ambiguous and returns <=2000 with explicit truncated flag; unknown op errors}; {action:'shot',params:{}} — viewport-only screenshot via the fixed CDP Page.captureScreenshot template (captureBeyondViewport/full_page are never sent); the server generates a per-run evidence id (R<HHMMSS>-<6hex>, not caller-settable), saves the PNG under temp/reflex_evidence/<run_id>/shots/ and appends temp/reflex_evidence/<run_id>/evidence.jsonl; returns {shot:true, path, bytes, width, height, ms, full_page:false} plus top-level run_id and shots list [{seq,path,bytes,width,height,ms,error?}]; results never contain base64; any capture/decode/verify/write failure fails the step explicitly (halt at first failed step). condition={type:'text_contains'|'text_not_contains'|'element_exists'|'element_missing'|'url_contains'|'event_fired',value} (value must be non-empty string <=500 chars; type 'event_fired' is supported: value is the event name, ok when the page-side collector has recorded it). Optional per-step pre/post condition objects. Max 32 steps; selector<=300 chars (non-blank); text<=500 chars (type requires non-empty); unknown actions/keys/params rejected before ANY execution; 'navigate' forbidden. Stops at first failed step (verify ok=false counts as failure) AND after ANY navigation following a step: same-origin => status 'stopped', cross-origin => status 'error' (batch halts; remaining steps never run; call again on the new page). Returns {status:'success'|'failed'|'stopped'|'error', mode:'reflex_steps', tab_id, origin, steps_total, steps_completed, stopped_at (step index or null), stop_reason, steps:[{index,action,ok,ms,result?,error?,url?,origin?}], error?}; outer status never masks a failure."
+          },
+          "nav_policy": {
+            "type": "string",
+            "enum": ["halt", "continue"],
+            "default": "halt",
+            "description": "[Optional, only meaningful with reflex_steps] How the batch reacts to navigation detected after a step. 'halt' (default): unchanged behavior - same-origin navigation => status 'stopped' (stop_reason 'navigation'), cross-origin => status 'error' (stop_reason 'cross_origin_navigation'); remaining steps do not run; re-call on the new page. 'continue': same-origin navigation does NOT stop the batch - the runner confirms the NEW document is ready (deadline ~3s; unconfirmable => batch stops, the old page is never treated as the new page), resets the page baseline (url/origin/timeOrigin), reapplies focus emulation + event-collector injection, records navigation:'continued' on that step, and executes the remaining steps on the NEW page; cross-origin navigation still errors immediately even under 'continue'; step_failed/probe_failed behavior unchanged. Invalid values are rejected before any execution."
+          }
+        }
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "update_working_checkpoint",
+      "description": "Short-term working notepad (auto-injected each turn). Call early/mid task only when there is non-obvious state worth keeping. When: (1) after reading SOP — store needs & constraints (skip tasks <5 steps); (2) before subtask switch / context flush; (3) after repeated failures — re-read SOP and store new findings; (4) on new task — replace notepad, drop old progress, keep still-valid constraints.\n\nDon't call: tasks <5 steps, greetings, or when the task is done (use start_long_term_update instead).",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "key_info": {
+            "type": "string",
+            "description": "Replaces current notepad (<200 tokens). Incremental update: review existing, keep valid, add/remove/modify. Use this compact structure (omit empty sections):\n## Goal — one-line current task\n## Requirements & Constraints — user requirements, constraints, pitfalls, key parameters, exact file paths\n## Progress — Done: / In progress: / Blocked:\n## Decisions — decisions and rationale\n## Next — next concrete action\nStore only non-obvious state worth carrying. Don't store: ephemeral info, obvious context, old task info when user switched tasks. Prefer over-updating over losing key info"
+          }
+        }
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "ask_user",
+      "description": "Interrupt task to ask user when needing decisions, extra info, or facing unresolvable blockers. Multiple questions should in one call",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "question": {
+            "type": "string",
+            "description": "For multiple questions, one per line (contain candidates)"
+          },
+          "candidates": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Optional quick-select choices for a single question only. Leave empty for multi-questions"
+          }
+        }
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "start_long_term_update",
+      "description": "After a long task completes, distill long-term memory. Call when discovering info worth remembering (env facts/user prefs/lessons learned). Skip if memory already updated or in autonomous flow. Must call when a task that took 15+ turns is completed.",
+      "parameters": {
+        "type": "object",
+        "properties": {}
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "load_procedure",
+      "description": "Explicitly select and read a complete UTF-8 procedure. Does not remove safety rules. On incomplete/error use stated recovery; never assume fully loaded.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "Explicit procedure file path"
+          }
+        },
+        "required": [
+          "path"
+        ]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "collect_file",
+      "description": "Explicit opt-in deterministic local byte-page aggregation, no execution/approval/polling. Complete result is UTF-8 or base64 with SHA256. Cumulative read, step and JSON output budgets; errors return no partial body and require restart. Stat checks are not atomic. EOF does not imply original process success.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "Explicit regular file path"
+          },
+          "page_bytes": {
+            "type": "integer",
+            "description": "Positive cumulative limit (page_bytes is per page); default 4096"
+          },
+          "max_steps": {
+            "type": "integer",
+            "description": "Positive cumulative limit (page_bytes is per page); default 64"
+          },
+          "max_read_bytes": {
+            "type": "integer",
+            "description": "Positive cumulative limit (page_bytes is per page); default 256000"
+          },
+          "max_output_chars": {
+            "type": "integer",
+            "description": "Positive cumulative limit (page_bytes is per page); default 15000"
+          },
+          "timeout_seconds": {
+            "type": "number",
+            "description": "Cooperative deadline between local reads, default 5, maximum 30 seconds; cannot interrupt OS I/O"
+          }
+        },
+        "required": [
+          "path"
+        ]
+      }
+    }
   }
 ]
