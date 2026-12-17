@@ -1,7 +1,7 @@
 """Project Mode plugin — 零核心代码改动实现 GA 项目模式。
 
 机制：注册 agent_before hook（agent_loop.py 中每个用户轮触发一次）。
-当项目模式激活时，把 L1 层（规则 + 记忆文件指针 + 收尾纪律）追加到最后一条 user message（str 直接拼接，多模态 list 追加 text block）。
+当项目模式激活时，把 L1 层（规则 + 记忆文件指针 + 可选 ICM 工作区入口 + 收尾纪律）追加到最后一条 user message（str 直接拼接，多模态 list 追加 text block）。
 两层设计：L1 每轮全量注入（轻量、稳定）；L2 = project_memory.md 全文不注入，
 由模型按 L1 中的指针与线索（行数/大小）自行判断是否用 file 工具读取。
 利用 messages 是 list 引用的事实，直接 mutate 即反映到真正发给 LLM 的内容。
@@ -11,12 +11,16 @@
 目录约定：
   temp/projects/<项目名>/project_memory.md   单文件全文注入的项目记忆
   temp/projects/<项目名>/                     项目私域文件（todo 等），解决多项目覆盖
+  temp/projects/<项目名>/AGENTS.md            可选 ICM 工作区入口（有界注入）
+  temp/projects/<项目名>/CONTEXT.md           可选 ICM 流程/schema（按需读取）
 """
 import os
 import plugins.hooks as hooks
 
 _PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _TEMP = os.path.join(_PROJECT_ROOT, 'temp')
+_ICM_AGENTS_MAX_CHARS = 6000
+_ICM_AGENTS_MAX_LINES = 80
 
 
 def _active_project(ctx=None):
@@ -43,10 +47,79 @@ def _memory_stat(name):
     return False, 0, 0
 
 
+def _read_icm_agents(path):
+    """读取 ICM 根入口；返回 (有界文本, 总行数, 字节数, 是否截断)。"""
+    try:
+        with open(path, encoding='utf-8', errors='replace') as fh:
+            data = fh.read()
+    except OSError:
+        return None, 0, 0, False
+
+    lines = data.splitlines()
+    nbytes = len(data.encode('utf-8'))
+    if not data.strip():
+        return None, len(lines), nbytes, False
+
+    text = '\n'.join(lines[:_ICM_AGENTS_MAX_LINES])
+    truncated = len(lines) > _ICM_AGENTS_MAX_LINES or len(text) > _ICM_AGENTS_MAX_CHARS
+    if len(text) > _ICM_AGENTS_MAX_CHARS:
+        text = text[:_ICM_AGENTS_MAX_CHARS]
+    return text, len(lines), nbytes, truncated
+
+
+def _icm_injection(name):
+    """检测可选 ICM 工作区文件并构造 L1 入口段；旧项目返回空字符串。"""
+    pdir = _project_dir(name)
+    agents_path = os.path.join(pdir, 'AGENTS.md')
+    context_path = os.path.join(pdir, 'CONTEXT.md')
+    agents, lines, nbytes, truncated = _read_icm_agents(agents_path)
+    context_exists = os.path.isfile(context_path)
+
+    if not agents and not context_exists:
+        return ''
+
+    routing = (
+        "需要流程或 schema 时再读 CONTEXT.md，不要预加载其他阶段。"
+        if context_exists
+        else "严格按该入口路由，不要预加载其他阶段。"
+    )
+    parts = [
+        "\n## ICM 工作区入口\n",
+        f"- 本项目包含 ICM 工作区结构。任务开始先遵循 AGENTS.md 的入口与路由；{routing}\n",
+        "- 分工：稳定概念、阶段规则与产物沉淀在 ICM 对应目录与文档中并用 [[文件名]] 互引；project_memory.md 仅记跨会话避坑与活日志，避免重复存储。\n",
+    ]
+    if agents:
+        scope = "以下为有界摘录" if truncated else "以下为完整入口"
+        parts.append(
+            f"- AGENTS.md：{agents_path}（{lines} 行 / {nbytes} 字节；{scope}）\n"
+        )
+        if truncated:
+            parts.append(
+                f"- AGENTS.md 超过 L1 注入上限，完整内容请按需读取 {agents_path}。\n"
+            )
+        parts.append("\n[AGENTS.md]\n")
+        parts.append(agents)
+        parts.append("\n[/AGENTS.md]\n")
+    elif context_exists:
+        parts.append("- 未找到非空 AGENTS.md；请以下列 CONTEXT.md 为入口线索。\n")
+
+    if context_exists:
+        try:
+            context_bytes = os.path.getsize(context_path)
+        except OSError:
+            context_bytes = 0
+        parts.append(
+            f"- CONTEXT.md：{context_path}（{context_bytes} 字节）；"
+            "需要流程或 schema 时再读。\n"
+        )
+    return ''.join(parts)
+
+
 def _build_injection(name):
     """构造追加到 user message 末尾的内容（两层设计的 L1 层）。
 
-    L1（每轮全量注入）：规范/规则/操作说明 + 记忆文件指针（含行数/大小线索）。
+    L1（每轮全量注入）：规范/规则/操作说明 + 记忆文件指针（含行数/大小线索）
+    + 可选 ICM 工作区入口。
     L2（按需）：project_memory.md 全文不注入，由模型自行判断是否用 file 工具去读。
     """
     pdir = _project_dir(name)
@@ -60,12 +133,15 @@ def _build_injection(name):
         )
     else:
         mem_hint = f"项目记忆 {mem_path} 暂为空（本项目尚无沉淀），无需读取。"
+    icm_hint = _icm_injection(name)
     return (
         f"\n\n---\n"
         f"[PROJECT MODE: {name}]\n"
-        f"你正在「{name}」项目模式中。\n\n"
-        f"## 规则\n"
+        f"你正在「{name}」项目模式中。\n"
+        f"{icm_hint}"
+        f"\n## 规则\n"
         f"- 项目私域目录：{pdir}（todo、草稿、产物一律放这里，勿放 temp 根目录）\n"
+        f"- 知识互联：概念、文档、决策互引默认使用 [[文件名]]（或 [[文件名|别名]]），核心概念用 [[概念名]] 标出，一份事实只放一个家；新建/沉淀笔记优先附 3~4 行极简 YAML frontmatter（type / status / tags / description）。\n"
         f"- {mem_hint}\n\n"
         f"## 收尾纪律\n"
         f"干完本轮活后自问一个问题：「记忆归零、重新接手本项目的我，缺了本轮哪条信息会重复付出认知代价"
