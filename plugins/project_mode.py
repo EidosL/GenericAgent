@@ -1,18 +1,19 @@
-"""Project Mode plugin — 零核心代码改动实现 GA 项目模式。
+"""Project Mode plugin — 零核心代码改动实现 GA 项目模式（纯 ICM 工作区）。
 
 机制：注册 agent_before hook（agent_loop.py 中每个用户轮触发一次）。
-当项目模式激活时，把 L1 层（规则 + 记忆文件指针 + 可选 ICM 工作区入口 + 收尾纪律）追加到最后一条 user message（str 直接拼接，多模态 list 追加 text block）。
-两层设计：L1 每轮全量注入（轻量、稳定）；L2 = project_memory.md 全文不注入，
-由模型按 L1 中的指针与线索（行数/大小）自行判断是否用 file 工具读取。
+当项目模式激活时，把 L1 层（ICM 入口 + 规则 + 默认 wikilink 约定 + ICM 原生收尾纪律）
+追加到最后一条 user message（str 直接拼接，多模态 list 追加 text block）。
+两层设计：L1 每轮全量注入（轻量、稳定，AGENTS.md 有界注入）；L2（CONTEXT.md 与各阶段/概念文档）
+全文不预加载，由模型按 AGENTS.md 路由按需用 file 工具读取。
 利用 messages 是 list 引用的事实，直接 mutate 即反映到真正发给 LLM 的内容。
 
 激活态保存在当前 GenericAgent 实例的 _ga_project_mode_name；各会话互不干扰。
 
-目录约定：
-  temp/projects/<项目名>/project_memory.md   单文件全文注入的项目记忆
-  temp/projects/<项目名>/                     项目私域文件（todo 等），解决多项目覆盖
-  temp/projects/<项目名>/AGENTS.md            可选 ICM 工作区入口（有界注入）
-  temp/projects/<项目名>/CONTEXT.md           可选 ICM 流程/schema（按需读取）
+目录约定（ICM 原生，Status lives on disk）：
+  temp/projects/<项目名>/AGENTS.md            ICM 工作区总入口（有界注入）
+  temp/projects/<项目名>/CONTEXT.md           ICM 形态、流程与 schema（按需读取）
+  temp/projects/<项目名>/                     项目私域目录（阶段目录、concepts/、_tools/ 等）
+  temp/projects/<项目名>/project_memory.md    [历史遗留只读] 旧项目迁移参考，新项目不再创建
 """
 import os
 import plugins.hooks as hooks
@@ -68,7 +69,7 @@ def _read_icm_agents(path):
 
 
 def _icm_injection(name):
-    """检测可选 ICM 工作区文件并构造 L1 入口段；旧项目返回空字符串。"""
+    """检测 ICM 工作区入口并构造 L1 入口段；尚未初始化时返回初始化引导段。"""
     pdir = _project_dir(name)
     agents_path = os.path.join(pdir, 'AGENTS.md')
     context_path = os.path.join(pdir, 'CONTEXT.md')
@@ -76,7 +77,11 @@ def _icm_injection(name):
     context_exists = os.path.isfile(context_path)
 
     if not agents and not context_exists:
-        return ''
+        return (
+            "\n## ICM 工作区待初始化\n"
+            "- 本项目尚未建立 ICM 工作区骨架（缺少 AGENTS.md / CONTEXT.md）。\n"
+            "- 请先读取 ../memory/icm-architect/SKILL.md，根据项目目标建立最小 ICM 入口（AGENTS.md + CONTEXT.md）后再推进，勿退回单文件堆积。\n"
+        )
 
     routing = (
         "需要流程或 schema 时再读 CONTEXT.md，不要预加载其他阶段。"
@@ -85,8 +90,8 @@ def _icm_injection(name):
     )
     parts = [
         "\n## ICM 工作区入口\n",
-        f"- 本项目包含 ICM 工作区结构。任务开始先遵循 AGENTS.md 的入口与路由；{routing}\n",
-        "- 分工：稳定概念、阶段规则与产物沉淀在 ICM 对应目录与文档中并用 [[文件名]] 互引；project_memory.md 仅记跨会话避坑与活日志，避免重复存储。\n",
+        f"- 本项目为 ICM 工作区。任务开始先遵循 AGENTS.md 的入口与路由；{routing}\n",
+        "- 状态原则（Status lives on disk）：阶段进展由磁盘实际产物与 check.md 体现，文档状态记在各自 YAML frontmatter 的 status 字段中，不另建平行的汇总日志。\n",
     ]
     if agents:
         scope = "以下为有界摘录" if truncated else "以下为完整入口"
@@ -118,21 +123,18 @@ def _icm_injection(name):
 def _build_injection(name):
     """构造追加到 user message 末尾的内容（两层设计的 L1 层）。
 
-    L1（每轮全量注入）：规范/规则/操作说明 + 记忆文件指针（含行数/大小线索）
-    + 可选 ICM 工作区入口。
-    L2（按需）：project_memory.md 全文不注入，由模型自行判断是否用 file 工具去读。
+    L1（每轮全量注入）：ICM 入口（AGENTS.md 有界内容 + CONTEXT.md 指针）+ 规则 + 收尾纪律。
+    L2（按需）：CONTEXT.md 与各阶段/概念文档正文不预加载，按路由用 file 工具读取。
     """
     pdir = _project_dir(name)
     mem_path = _mem_path(name)
     exists, lines, nbytes = _memory_stat(name)
+    legacy_line = ""
     if exists and nbytes > 0:
-        mem_hint = (
-            f"项目全量记忆在 {mem_path}（{lines} 行 / {nbytes} 字节）。"
-            f"本轮任务若涉及项目上下文（接续工作、查约定、避坑），先读它再动手；"
-            f"若与项目认知无关（闲聊、独立小事），可不读。自行判断。"
+        legacy_line = (
+            f"- 历史遗留参考：检测到旧版 {mem_path}（{lines} 行 / {nbytes} 字节）；"
+            "仅作只读参考，请逐步迁入 ICM 对应阶段或概念文档后删除，不再向其追加。\n"
         )
-    else:
-        mem_hint = f"项目记忆 {mem_path} 暂为空（本项目尚无沉淀），无需读取。"
     icm_hint = _icm_injection(name)
     return (
         f"\n\n---\n"
@@ -140,13 +142,14 @@ def _build_injection(name):
         f"你正在「{name}」项目模式中。\n"
         f"{icm_hint}"
         f"\n## 规则\n"
-        f"- 项目私域目录：{pdir}（todo、草稿、产物一律放这里，勿放 temp 根目录）\n"
+        f"- 项目私域目录：{pdir}（阶段目录、概念笔记、草稿、产物一律放这里，勿放 temp 根目录）\n"
         f"- 知识互联：概念、文档、决策互引默认使用 [[文件名]]（或 [[文件名|别名]]），核心概念用 [[概念名]] 标出，一份事实只放一个家；新建/沉淀笔记优先附 3~4 行极简 YAML frontmatter（type / status / tags / description）。\n"
-        f"- {mem_hint}\n\n"
+        f"{legacy_line}\n"
         f"## 收尾纪律\n"
         f"干完本轮活后自问一个问题：「记忆归零、重新接手本项目的我，缺了本轮哪条信息会重复付出认知代价"
-        f"——再踩一次坑、再摸索一次、再问一次用户？」会的，就用 file 工具把那条追加进 {mem_path}，"
-        f"写成未来的自己能直接复用的一句话；不会的，一个字都不写。\n"
+        f"——再踩一次坑、再摸索一次、再问一次用户？」会的，直接落盘到对应的 ICM 位置"
+        f"（阶段产物、对应 concepts/ 概念卡、或对应 CONTEXT.md 的规则/避坑），并更新相关文件的 status 字段或 check.md，"
+        f"用 [[文件名]] 互引；不会的，一个字都不写。\n"
         f"---"
     )
 

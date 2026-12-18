@@ -1,4 +1,4 @@
-"""Regression tests for optional ICM workspace & default wikilink support in Project Mode."""
+"""Regression tests for pure-ICM Project Mode & default wikilink support."""
 import json
 from pathlib import Path
 import subprocess
@@ -18,31 +18,29 @@ def _make_project(tmp_path, monkeypatch):
     return project
 
 
-def test_default_project_injection_includes_wikilink_rule_without_icm(tmp_path, monkeypatch):
+def test_uninitialized_project_prompts_icm_bootstrap_without_project_memory(tmp_path, monkeypatch):
     project = _make_project(tmp_path, monkeypatch)
-    mem = project / "project_memory.md"
-    mem.write_bytes(b"known fact\n")
 
     injection = project_mode._build_injection("demo")
 
-    expected = (
-        f"\n\n---\n"
-        f"[PROJECT MODE: demo]\n"
-        f"你正在「demo」项目模式中。\n\n"
-        f"## 规则\n"
-        f"- 项目私域目录：{project}（todo、草稿、产物一律放这里，勿放 temp 根目录）\n"
-        f"- 知识互联：概念、文档、决策互引默认使用 [[文件名]]（或 [[文件名|别名]]），核心概念用 [[概念名]] 标出，一份事实只放一个家；新建/沉淀笔记优先附 3~4 行极简 YAML frontmatter（type / status / tags / description）。\n"
-        f"- 项目全量记忆在 {mem}（1 行 / 11 字节）。"
-        f"本轮任务若涉及项目上下文（接续工作、查约定、避坑），先读它再动手；"
-        f"若与项目认知无关（闲聊、独立小事），可不读。自行判断。\n\n"
-        f"## 收尾纪律\n"
-        f"干完本轮活后自问一个问题：「记忆归零、重新接手本项目的我，缺了本轮哪条信息会重复付出认知代价"
-        f"——再踩一次坑、再摸索一次、再问一次用户？」会的，就用 file 工具把那条追加进 {mem}，"
-        f"写成未来的自己能直接复用的一句话；不会的，一个字都不写。\n"
-        f"---"
-    )
-    assert injection == expected
-    assert "## ICM 工作区入口" not in injection
+    assert "## ICM 工作区待初始化" in injection
+    assert "../memory/icm-architect/SKILL.md" in injection
+    assert "project_memory.md" not in injection
+    assert "[[文件名]]" in injection
+    assert str(project) in injection
+
+
+def test_legacy_project_memory_is_readonly_migration_hint(tmp_path, monkeypatch):
+    project = _make_project(tmp_path, monkeypatch)
+    mem = project / "project_memory.md"
+    mem.write_bytes(b"legacy note\n")
+
+    injection = project_mode._build_injection("demo")
+
+    assert "## ICM 工作区待初始化" in injection
+    assert f"历史遗留参考：检测到旧版 {mem}（1 行 / 12 字节）" in injection
+    assert "仅作只读参考" in injection
+    assert "不再向其追加" in injection
 
 
 def test_agents_entry_is_injected_without_context_body(tmp_path, monkeypatch):
@@ -53,10 +51,13 @@ def test_agents_entry_is_injected_without_context_body(tmp_path, monkeypatch):
     injection = project_mode._build_injection("demo")
 
     assert "## ICM 工作区入口" in injection
+    assert "Status lives on disk" in injection
     assert str(agents) in injection
     assert "# Entry\nRead stages/01 first." in injection
     assert "以下为完整入口" in injection
-    assert "CONTEXT.md" not in injection
+    assert "- CONTEXT.md：" not in injection
+    assert "需要流程或 schema 时再读" not in injection
+    assert "project_memory.md" not in injection
 
 
 def test_context_is_pointer_only_when_agents_exists(tmp_path, monkeypatch):
@@ -124,7 +125,7 @@ def test_multimodal_hook_appends_icm_text_block(tmp_path, monkeypatch):
     block = messages[0]["content"][-1]
     assert block["type"] == "text"
     assert "## ICM 工作区入口" in block["text"]
-    assert "分工：稳定概念、阶段规则与产物沉淀在 ICM 对应目录与文档中" in block["text"]
+    assert "Status lives on disk" in block["text"]
     assert "# Entry" in block["text"]
 
 
@@ -179,3 +180,33 @@ def test_icm_links_script_dangling_wikilink_modes(tmp_path):
     assert lenient.returncode == 0, lenient.stdout + lenient.stderr
     assert "WARN note.md: [[UnbackedConcept]]" in lenient.stdout
     assert "0 broken, 1 dangling wikilinks" in lenient.stdout
+
+
+def test_workspace_cmd_prepare_and_registry_use_icm_without_project_memory(tmp_path, monkeypatch):
+    from frontends import workspace_cmd
+
+    monkeypatch.setattr(workspace_cmd, "_REPO_ROOT", str(tmp_path))
+
+    target = tmp_path / "repo_demo"
+    target.mkdir()
+
+    r = workspace_cmd.prepare(str(target))
+    assert r["ok"], r
+    assert r["has_icm"] is False
+    assert "mem_text" not in r
+    assert not (target / "project_memory.md").exists()
+
+    items = workspace_cmd.registry_list()
+    assert len(items) == 1
+    assert items[0]["has_icm"] is False
+    assert items[0]["icm_lines"] == 0
+    assert "mem_lines" not in items[0]
+
+    (target / "CONTEXT.md").write_text("# Demo\n\nline 2\n", encoding="utf-8")
+    items2 = workspace_cmd.registry_list()
+    assert items2[0]["has_icm"] is True
+    assert items2[0]["icm_lines"] == 3
+
+    # Clean up junction safely before tmp_path teardown
+    workspace_cmd.remove_dir_link(r["link"])
+

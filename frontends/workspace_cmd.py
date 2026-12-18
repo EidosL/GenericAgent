@@ -5,8 +5,8 @@
     前端在
     `<repo>/temp/projects/<name>` 建一个指向用户真实绝对路径的目录联接(junction),
     并可按需写激活锚 `<repo>/temp/.active_project.<pid>`。project_mode 插件
-    照常每轮注入 L1,并把 project_memory.md / 产物经 junction 写进真实仓库根
-    (与 Claude Code 在仓库根放 CLAUDE.md 同理,已接受)。
+    照常每轮注入 L1,并把 ICM 入口文档(AGENTS.md / CONTEXT.md)与产物经 junction
+    写进真实仓库根(与 Claude Code 在仓库根放 CLAUDE.md 同理,已接受)。
   * **路径基准必须与插件一致**:插件的 `_TEMP` 是基于其 `__file__` 的 `<repo>/temp`
     绝对路径(非 cwd)。本模块也从自身 `__file__` 推 `<repo>/temp`(frontends/ 的上一级
     即 repo 根),两边独立计算但结果一致,互不 import。
@@ -271,26 +271,31 @@ def registry_remove(name: str) -> None:
         _registry_save(items)
 
 
-def _mem_lines(link: str) -> int:
-    """project_memory.md 行数(经 junction 读真实文件);读不到返回 0。"""
-    mp = os.path.join(link, "project_memory.md")
-    try:
-        with open(mp, encoding="utf-8", errors="replace") as fh:
-            return sum(1 for _ in fh)
-    except OSError:
-        return 0
+def _icm_entry_info(link: str) -> tuple[bool, int]:
+    """检测 ICM 入口(AGENTS.md / CONTEXT.md)是否存在及其行数(经 junction 读真实文件)。"""
+    for fname in ("AGENTS.md", "CONTEXT.md"):
+        p = os.path.join(link, fname)
+        if os.path.isfile(p):
+            try:
+                with open(p, encoding="utf-8", errors="replace") as fh:
+                    return True, sum(1 for _ in fh)
+            except OSError:
+                return True, 0
+    return False, 0
 
 
 def registry_list() -> list[dict]:
-    """供 picker 候选列表:[{name, path, last_used, mem_lines, dangling}],按最近使用倒序。"""
+    """供 picker 候选列表:[{name, path, last_used, has_icm, icm_lines, dangling}],按最近使用倒序。"""
     out = []
     for name, ent in registry_load().items():
         path = (ent or {}).get("path") or ""
+        has_icm, icm_lines = _icm_entry_info(_link_path(name)) if path else (False, 0)
         out.append({
             "name": name,
             "path": path,
             "last_used": int((ent or {}).get("last_used") or 0),
-            "mem_lines": _mem_lines(_link_path(name)) if path else 0,
+            "has_icm": has_icm,
+            "icm_lines": icm_lines,
             "dangling": not (path and os.path.isdir(path)),
         })
     out.sort(key=lambda x: x["last_used"], reverse=True)
@@ -322,8 +327,8 @@ def validate_path(abs_path: str) -> tuple[bool, str]:
 # --------------------------------------------------------------------------- #
 def prepare(abs_path: str) -> dict:
     """准备 workspace,但不写进程级激活锚。返回:
-       {ok, name, link, target, mem_text, warning, error}。
-    流程:校验 -> name -> 幂等建链 -> 确保 project_memory.md 存在 -> 注册 -> 回读记忆。
+       {ok, name, link, target, has_icm, warning, error}。
+    流程:校验 -> name -> 幂等建链 -> 检测 ICM 入口 -> 注册。
     TUI 多会话隔离使用本函数,避免多个 session 争用同一个 pid 锚。"""
     p = abs_path.strip().strip('"').strip("'") if abs_path else ""
     ok, msg = validate_path(p)
@@ -352,25 +357,11 @@ def prepare(abs_path: str) -> dict:
         if not make_dir_link(target, link):
             return {"ok": False, "error": "创建 junction 失败(见 stderr)"}
 
-    # 确保 project_memory.md 存在(经 junction 落到真实仓库根)
-    mem_path = os.path.join(link, "project_memory.md")
-    if not os.path.isfile(mem_path):
-        try:
-            open(mem_path, "a", encoding="utf-8").close()
-        except OSError as e:
-            warning = f"无法创建 project_memory.md: {e}"
-
-    mem_text = ""
-    try:
-        with open(mem_path, encoding="utf-8", errors="replace") as fh:
-            mem_text = fh.read()
-    except OSError:
-        pass
-
+    has_icm, _ = _icm_entry_info(link)
     registry_upsert(name, target)
 
     return {"ok": True, "name": name, "link": link, "target": target,
-            "mem_text": mem_text, "warning": warning, "error": ""}
+            "has_icm": has_icm, "warning": warning, "error": ""}
 
 
 def activate(abs_path: str) -> dict:

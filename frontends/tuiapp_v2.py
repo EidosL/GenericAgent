@@ -6051,14 +6051,14 @@ class GenericAgentTUI(App[None]):
         choices = []
         for it in workspace_cmd.registry_list():
             age = _short_age(it["last_used"]) if it["last_used"] else "—"
-            mem = f"{it['mem_lines']}行记忆" if it["mem_lines"] else "空"
+            icm = f"ICM {it['icm_lines']}行" if it.get("has_icm") else "待建ICM"
             flag = " ⚠失效" if it["dangling"] else ""
             # 显示名取真实目录 basename（天然不含 junction 的 -hash8 后缀）；
             # dangling 无 path 时退回剥掉 name 尾部 hash。名称省略末尾、路径
             # 省略中间，整行经 ChoiceList 单行渲染不会折行。
             disp = os.path.basename((it["path"] or "").rstrip("/\\")) \
                 or re.sub(r"-[0-9a-f]{8}$", "", it["name"])
-            label = f"{_cell_head(disp, 22)} · {_cell_mid(it['path'], 46)} · {age} · {mem}{flag}"
+            label = f"{_cell_head(disp, 22)} · {_cell_mid(it['path'], 46)} · {age} · {icm}{flag}"
             choices.append((label, it["path"]))
         head = ("指定工作目录（输入绝对路径回车新建/进入，或从下方选择已有 · "
                 "↑/↓ 移动，→/Enter 确认，Esc 取消）")

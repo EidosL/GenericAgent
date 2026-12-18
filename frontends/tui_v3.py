@@ -4429,9 +4429,9 @@ class SB:
             disp = (os.path.basename((it['path'] or '').rstrip('/\\'))
                     or re.sub(r'-[0-9a-f]{8}$', '', it['name']))
             age = _rel(it['last_used']) if it['last_used'] else '—'
-            mem = (f"{it['mem_lines']}行" if it['mem_lines'] else '空')
+            icm = (f"ICM {it['icm_lines']}行" if it.get('has_icm') else '待建ICM')
             flag = ' ⚠' if it['dangling'] else ''
-            options.append(f"{_cell_head(disp, 22)} · {_cell_mid(it['path'], 46)} · {age} · {mem}{flag}")
+            options.append(f"{_cell_head(disp, 22)} · {_cell_mid(it['path'], 46)} · {age} · {icm}{flag}")
             paths.append(it['path'])
             # 搜索键含完整路径（显示中间省略，但搜索看完整 — 与 v2 _filter_choices 一致）。
             fkeys.append(f"{disp} {it['path']}")
