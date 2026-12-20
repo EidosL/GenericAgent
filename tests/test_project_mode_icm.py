@@ -18,29 +18,54 @@ def _make_project(tmp_path, monkeypatch):
     return project
 
 
-def test_uninitialized_project_prompts_icm_bootstrap_without_project_memory(tmp_path, monkeypatch):
+def test_uninitialized_project_auto_creates_minimal_icm_skeleton(tmp_path, monkeypatch):
     project = _make_project(tmp_path, monkeypatch)
 
     injection = project_mode._build_injection("demo")
 
-    assert "## ICM 工作区待初始化" in injection
-    assert "../memory/icm-architect/SKILL.md" in injection
-    assert "project_memory.md" not in injection
+    agents = project / "AGENTS.md"
+    context = project / "CONTEXT.md"
+    inbox = project / "project_memory.md"
+    assert agents.is_file()
+    assert context.is_file()
+    assert inbox.is_file()
+    assert "type: inbox" in inbox.read_text(encoding="utf-8")
+    assert "## ICM 工作区入口" in injection
+    assert "已自动落盘最小 ICM 骨架（AGENTS.md, CONTEXT.md, project_memory.md）" in injection
+    assert "[[CONTEXT]]" in agents.read_text(encoding="utf-8")
+    assert "[[project_memory]]" in agents.read_text(encoding="utf-8")
     assert "[[文件名]]" in injection
+    assert "## Inbox（暂存记忆）" in injection
+    assert "整理提醒：Inbox 已达到阈值" not in injection
     assert str(project) in injection
 
+    # 第二次进入幂等：不再提示“已自动落盘”，也不覆盖用户已改内容
+    agents.write_text("# Custom Entry\n", encoding="utf-8")
+    inbox.write_text("- keep this note\n", encoding="utf-8")
+    second = project_mode._build_injection("demo")
+    assert "已自动落盘最小 ICM 骨架" not in second
+    assert agents.read_text(encoding="utf-8") == "# Custom Entry\n"
+    assert inbox.read_text(encoding="utf-8") == "- keep this note\n"
 
-def test_legacy_project_memory_is_readonly_migration_hint(tmp_path, monkeypatch):
+
+def test_zero_byte_project_memory_gets_inbox_header_and_threshold_warns(tmp_path, monkeypatch):
     project = _make_project(tmp_path, monkeypatch)
     mem = project / "project_memory.md"
-    mem.write_bytes(b"legacy note\n")
+    mem.write_bytes(b"")
 
     injection = project_mode._build_injection("demo")
 
-    assert "## ICM 工作区待初始化" in injection
-    assert f"历史遗留参考：检测到旧版 {mem}（1 行 / 12 字节）" in injection
-    assert "仅作只读参考" in injection
-    assert "不再向其追加" in injection
+    assert (project / "AGENTS.md").is_file()
+    assert (project / "CONTEXT.md").is_file()
+    assert "type: inbox" in mem.read_text(encoding="utf-8")
+    assert "## Inbox（暂存记忆）" in injection
+    assert "整理提醒：Inbox 已达到阈值" not in injection
+
+    # 超过行数阈值时触发整理提醒
+    mem.write_text("".join(f"- item {i}\n" for i in range(35)), encoding="utf-8")
+    warn_injection = project_mode._build_injection("demo")
+    assert "整理提醒：Inbox 已达到阈值" in warn_injection
+    assert "35 行" in warn_injection
 
 
 def test_agents_entry_is_injected_without_context_body(tmp_path, monkeypatch):
@@ -51,13 +76,13 @@ def test_agents_entry_is_injected_without_context_body(tmp_path, monkeypatch):
     injection = project_mode._build_injection("demo")
 
     assert "## ICM 工作区入口" in injection
+    assert "## Inbox（暂存记忆）" in injection
     assert "Status lives on disk" in injection
     assert str(agents) in injection
     assert "# Entry\nRead stages/01 first." in injection
     assert "以下为完整入口" in injection
     assert "- CONTEXT.md：" not in injection
     assert "需要流程或 schema 时再读" not in injection
-    assert "project_memory.md" not in injection
 
 
 def test_context_is_pointer_only_when_agents_exists(tmp_path, monkeypatch):
