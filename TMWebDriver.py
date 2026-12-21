@@ -104,7 +104,10 @@ class TMWebDriver:
                 try: result = self.execute_js(code, timeout=timeout, session_id=session_id,
                                               allow_fallback=bool(data.get('allowFallback', True)),
                                               skip_new_tab_grace=bool(data.get('skipNewTabGrace', False)))
-                except Exception as e: return json.dumps({'r': {'error': str(e)}}, ensure_ascii=False)
+                except Exception as e:
+                    # M1: keep structured error payloads (dict) intact across the remote bridge
+                    _err = e.args[0] if e.args and isinstance(e.args[0], dict) else str(e)
+                    return json.dumps({'r': {'error': _err}}, ensure_ascii=False)
                 try: safe_print('[remote result]', (str(code)[:50] + ' RESULT:' +str(result)[:50]).replace('\n', ' '))
                 except Exception: pass
                 return json.dumps({'r': result}, ensure_ascii=False)
@@ -215,7 +218,7 @@ class TMWebDriver:
             if not allow_fallback: cmd["allowFallback"] = False
             if skip_new_tab_grace: cmd["skipNewTabGrace"] = True
             response = self._remote_cmd(cmd).get('r', {})
-            if response.get('error'): raise Exception(response['error'])
+            if response.get('error') is not None: raise Exception(response['error'])
             return response
  
         session = self.sessions.get(session_id)

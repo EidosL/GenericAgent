@@ -33,6 +33,10 @@ def run(response, no_monitor=True):
         'temp_monitor_js': '', 'get_html': lambda *a, **kw: '<p>same</p>',
         'get_temp_texts': lambda *a: [],
         'find_changed_elements': lambda *a: {'changed': 0},
+        '_GA_HELPERS_JS': '/* helper prelude */',
+        '_ga_is_cmd_envelope': lambda s: False,
+        '_ga_split_phases': lambda s: [s],
+        '_ga_persist_shots': lambda v: (v, 0),
     }
     exec(compile(ast.Module(body=[node], type_ignores=[]), 'simphtml.py', 'exec'), env)
     return env['execute_js_rich']('1+1', Driver(response), no_monitor=no_monitor), sleeps

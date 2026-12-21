@@ -48,8 +48,8 @@ def _load_close_ns(fake_driver, registry):
     fmt_s = src.index("def format_error(e):")
     fmt_e = src.index("\ndef log_memory_access", fmt_s)
     close_s = src.index("def _is_tab_absent_error(")
-    close_e = src.index("# ===================== Reflex \u6b65\u9aa4\u6a21\u5f0f", close_s)
     wrap_s = src.index("def web_execute_js(script=None")
+    close_e = wrap_s
     wrap_e = src.index("\ndef expand_file_refs", wrap_s)
     ns = {
         "json": json, "os": os, "sys": sys, "traceback": traceback,
@@ -286,10 +286,13 @@ def test_wrapper_close_tab_id_routes_to_close():
     assert [c[0] for c in d.calls] == [_PC, _RV], d.calls
 
 
-def test_wrapper_close_tab_id_mutex_with_reflex_steps():
+def test_wrapper_legacy_reflex_params_removed_clearly():
     d, reg, ns = _mk()
-    res = ns["web_execute_js"](close_tab_id="4242", reflex_steps=[{"action": "observe"}])
-    assert res["status"] == "error" and "互斥" in res["error"], res
+    for kw in ({"reflex_steps": [{"action": "observe"}]}, {"nav_policy": "continue"}):
+        res = ns["web_execute_js"](close_tab_id="4242", **kw)
+        assert res["status"] == "error" and res["mode"] == "removed_param", res
+        assert "已移除" in res["error"] and "script" in res["error"] and "@ga-after-nav" in res["error"], res
+        assert list(kw)[0] in res["removed"], res
     assert d.calls == [], d.calls
 
 
@@ -364,12 +367,12 @@ def _load_do_web_execute_js():
     return ns["do_web_execute_js"], _FakeSelf(), calls
 
 
-def test_do_close_branch_mutex_with_reflex_steps():
+def test_do_legacy_reflex_params_removed_clearly():
     fn, fs, calls = _load_do_web_execute_js()
     out = list(fn(fs, {"close_tab_id": "4242",
                        "reflex_steps": [{"action": "observe", "params": {}}]}, None))
     text = "\n".join(str(x) for x in out)
-    assert "互斥" in text, text
+    assert "已移除" in text and "removed_param" in text and "@ga-after-nav" in text, text
     assert calls["web_execute_js"] == [], calls
 
 

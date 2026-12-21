@@ -49,119 +49,119 @@
   {
     "type": "function",
     "function": {
-            "name": "file_read",
-            "description": "读取文件内容。建议在修改文件前先读取，以确保获取最新的上下文和行号。支持分页读取或关键字搜索",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "path": {
-                        "type": "string",
-                        "description": "文件相对或绝对路径"
-                    },
-                    "start": {
-                        "type": "integer",
-                        "description": "起始行号（从 1 开始）"
-                    },
-                    "count": {
-                        "type": "integer",
-                        "description": "读取的行数",
-                        "default": 200
-                    },
-                    "keyword": {
-                        "type": "string",
-                        "description": "可选：忽略大小写的子串搜索，返回首个匹配周边内容，而非全部匹配"
-                    },
-                    "show_linenos": {
-                        "type": "boolean",
-                        "description": "是否显示行号，建议开启以辅助 file_patch 定位",
-                        "default": true
-                    },
-                    "version_mode": {
-                        "type": "string",
-                        "enum": [
-                            "legacy",
-                            "full",
-                            "refresh"
-                        ],
-                        "default": "legacy",
-                        "description": "Opt-in whole UTF-8 file snapshot/refresh. Omit paging, keyword and show_linenos. Legacy default unchanged. Bounded; errors require full recovery."
-                    },
-                    "baseline": {
-                        "type": "object",
-                        "description": "For refresh only: caller-owned exact complete text and version from full read or verified diff reconstruction. Never infer from disk cache/history. Missing/cropped baseline returns full.",
-                        "properties": {
-                            "text": {
-                                "type": "string"
-                            },
-                            "version": {
-                                "type": "object"
-                            }
-                        },
-                        "required": [
-                            "text",
-                            "version"
-                        ]
-                    },
-                    "selection": {
-                        "type": "object",
-                        "description": "Opt-in structural read. Omit legacy paging/version_mode/baseline. Returns complete selected units, NOT task completeness. Expand radius/parent pointer before full recovery. UTF-8 regular files <=2 MiB. Oversized selections fail, never clip.",
-                        "properties": {
-                            "kind": {
-                                "type": "string",
-                                "enum": [
-                                    "json",
-                                    "lines",
-                                    "paragraph",
-                                    "section"
-                                ]
-                            },
-                            "pointer": {
-                                "type": "string",
-                                "description": "JSON Pointer; empty selects root."
-                            },
-                            "start": {
-                                "type": "integer",
-                                "minimum": 1
-                            },
-                            "end": {
-                                "type": "integer",
-                                "minimum": 1
-                            },
-                            "line": {
-                                "type": "integer",
-                                "minimum": 1,
-                                "description": "Anchor line for paragraph/Markdown heading chunks."
-                            },
-                            "radius": {
-                                "type": "integer",
-                                "minimum": 0,
-                                "maximum": 100,
-                                "default": 0
-                            },
-                            "seen": {
-                                "type": "array",
-                                "description": "Caller-owned inclusive ranges already read, requires matching expected_version; accumulate ranges across reads.",
-                                "items": {
-                                    "type": "array",
-                                    "items": {
-                                        "type": "integer"
-                                    },
-                                    "minItems": 2,
-                                    "maxItems": 2
-                                }
-                            }
-                        },
-                        "required": [
-                            "kind"
-                        ]
-                    },
-                    "expected_version": {
-                        "type": "object",
-                        "description": "Exact version object from prior selection. Mismatch fails; discard prior seen ranges."
-                    }
+      "name": "file_read",
+      "description": "读取文件内容。建议在修改文件前先读取，以确保获取最新的上下文和行号。支持分页读取或关键字搜索",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "文件相对或绝对路径"
+          },
+          "start": {
+            "type": "integer",
+            "description": "起始行号（从 1 开始）"
+          },
+          "count": {
+            "type": "integer",
+            "description": "读取的行数",
+            "default": 200
+          },
+          "keyword": {
+            "type": "string",
+            "description": "可选：忽略大小写的子串搜索，返回首个匹配周边内容，而非全部匹配"
+          },
+          "show_linenos": {
+            "type": "boolean",
+            "description": "是否显示行号，建议开启以辅助 file_patch 定位",
+            "default": true
+          },
+          "version_mode": {
+            "type": "string",
+            "enum": [
+              "legacy",
+              "full",
+              "refresh"
+            ],
+            "default": "legacy",
+            "description": "Opt-in whole UTF-8 file snapshot/refresh. Omit paging, keyword and show_linenos. Legacy default unchanged. Bounded; errors require full recovery."
+          },
+          "baseline": {
+            "type": "object",
+            "description": "For refresh only: caller-owned exact complete text and version from full read or verified diff reconstruction. Never infer from disk cache/history. Missing/cropped baseline returns full.",
+            "properties": {
+              "text": {
+                "type": "string"
+              },
+              "version": {
+                "type": "object"
+              }
+            },
+            "required": [
+              "text",
+              "version"
+            ]
+          },
+          "selection": {
+            "type": "object",
+            "description": "Opt-in structural read. Omit legacy paging/version_mode/baseline. Returns complete selected units, NOT task completeness. Expand radius/parent pointer before full recovery. UTF-8 regular files <=2 MiB. Oversized selections fail, never clip.",
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "json",
+                  "lines",
+                  "paragraph",
+                  "section"
+                ]
+              },
+              "pointer": {
+                "type": "string",
+                "description": "JSON Pointer; empty selects root."
+              },
+              "start": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "end": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "line": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "Anchor line for paragraph/Markdown heading chunks."
+              },
+              "radius": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 100,
+                "default": 0
+              },
+              "seen": {
+                "type": "array",
+                "description": "Caller-owned inclusive ranges already read, requires matching expected_version; accumulate ranges across reads.",
+                "items": {
+                  "type": "array",
+                  "items": {
+                    "type": "integer"
+                  },
+                  "minItems": 2,
+                  "maxItems": 2
                 }
-            }
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "expected_version": {
+            "type": "object",
+            "description": "Exact version object from prior selection. Mismatch fails; discard prior seen ranges."
+          }
         }
+      }
+    }
   },
   {
     "type": "function",
@@ -219,14 +219,85 @@
   {
     "type": "function",
     "function": {
+      "name": "web_search",
+      "description": "网页搜索（基于 AnySearch）。仅返回 [{title, url, snippet}] 精简 JSON 列表用于发现链接，不抓取正文；需要阅读正文时再调用 web_fetch。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string",
+            "description": "搜索关键词"
+          },
+          "max_results": {
+            "type": "integer",
+            "description": "可选：返回的最大结果数"
+          },
+          "domain": {
+            "type": "string",
+            "description": "可选：AnySearch 垂直领域过滤（如 code、tech、academic、finance）"
+          }
+        },
+        "required": [
+          "query"
+        ]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "web_fetch",
+      "description": "读取已知 URL 并返回精简 Markdown（Firecrawl Local + Defuddle 三层确定性路由，失败自动回退并提供 raw_cache 逃生舱）。阅读已知公开 URL 时优先于 web_scan；需要登录态或交互操作时使用 web_execute_js。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "url": {
+            "type": "string",
+            "description": "目标 HTTP(S) URL"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "raw",
+              "article"
+            ],
+            "description": "提取模式：auto（三层路由）、raw（跳过 Defuddle）、article（强制 Defuddle）",
+            "default": "auto"
+          },
+          "js": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "never",
+              "always"
+            ],
+            "description": "Firecrawl Local 的 JS 渲染策略",
+            "default": "auto"
+          },
+          "timeout": {
+            "type": "integer",
+            "description": "抓取超时秒数",
+            "default": 20
+          }
+        },
+        "required": [
+          "url"
+        ]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
       "name": "web_scan",
-      "description": "获取当前页面的简化HTML内容和标签页列表。会移除隐藏/浮动/被遮盖的元素。切换页面后一般应先调用查看",
+      "description": "获取页面观测内容和标签页列表。默认 mode='html' 返回简化 HTML（会移除隐藏/浮动/被遮盖的元素；text_only 仅此模式有效）。mode='semantic' 返回穿透 open Shadow DOM 的紧凑语义树，带短 ref（`[ref=eN]`），ref 存在页面会话中：同一 document 内后续 web_execute_js 调用可直接把 @eN 传给 __ga.click/type/read/verify/wait。semantic 模式约 300ms（不触发页面变更监控），可选参数：scope（默认 'page' | 'viewport' | CSS 选择器 | 上一版快照的 '@eN'）、include_text（默认 true；false 去掉独立文本行）、max_nodes（默认 400，1..1000）、max_chars（默认 20000，200..50000）；被截断时返回 hint，可调大上限或缩小 scope。切换页面后一般应先调用查看",
       "parameters": {
         "type": "object",
         "properties": {
           "tabs_only": {
             "type": "boolean",
-            "description": "仅返回标签页列表和当前标签信息，不获取HTML内容"
+            "description": "仅返回标签页列表和当前标签信息，不获取HTML内容（忽略 mode 与 semantic 参数）"
           },
           "switch_tab_id": {
             "type": "string",
@@ -234,7 +305,39 @@
           },
           "text_only": {
             "type": "boolean",
-            "description": "只要纯文本不要HTML"
+            "description": "只要纯文本不要HTML（仅 mode='html' 有效）"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "html",
+              "semantic"
+            ],
+            "default": "html",
+            "description": "观测模式。'html'（默认）= 旧的简化 HTML（text_only 仅此模式有效）；'semantic' = 带 [ref=eN] 的语义快照，ref 可在后续 web_execute_js 调用中直接用 @eN（不可与 text_only 同用，文本用 include_text/scope 控制）。"
+          },
+          "scope": {
+            "type": "string",
+            "description": "[仅 semantic 模式] 快照根：'page'（默认）、'viewport'（只保留视口内可见节点）、CSS 选择器、或 '@eN'（上一版快照的 ref，用于聚焦局部）。mode='html' 时传会报参数错误。"
+          },
+          "include_text": {
+            "type": "boolean",
+            "default": true,
+            "description": "[仅 semantic 模式] 是否包含独立文本行（默认 true）。false 去掉 '- text \"...\"' 行，链接名/控件名仍保留。"
+          },
+          "max_nodes": {
+            "type": "integer",
+            "default": 400,
+            "minimum": 1,
+            "maximum": 1000,
+            "description": "[仅 semantic 模式] 最大节点数（默认 400，夹紧到 1..1000）。"
+          },
+          "max_chars": {
+            "type": "integer",
+            "default": 20000,
+            "minimum": 200,
+            "maximum": 50000,
+            "description": "[仅 semantic 模式] 最大字符数（默认 20000，夹紧到 200..50000，并与宿主 maxlen 取 min）。"
           }
         }
       }
@@ -244,21 +347,21 @@
     "type": "function",
     "function": {
       "name": "web_execute_js",
-      "description": "浏览器工具，基于 Reflex 执行层。浏览交互默认使用 reflex_steps：白名单语义步骤批处理（click/type/press/read/observe/verify/wait/turbo/shot），通过固定内部 CDP/JS 模板执行，绝不执行调用方 JS。reflex_steps 必须显式提供 switch_tab_id，指定在线 ext_ws 标签（无默认会话回退；目标标签不在线时明确报错、不回退）。可先用 web_scan tabs_only=true 获取 tab id。reflex_steps 与 script/new_tab_url 互斥。script 仅在 reflex_steps 无法表达的复杂操作（任意 JS）时作为逃生通道显式使用，不作默认；使用 script 时建议以正文 ```javascript 代码块形式，以免转义。设置 new_tab_url（仍用于开页）可通过扩展桥新建后台标签打开带主机名的完整 http(s) URL，不附加/不指向任何已有标签（与 reflex_steps 互斥；设置时忽略 script）。支持 Multi-call，用不同 switch_tab_id 并行操作多标签页。准确操作以减少 web_scan 调用。close_tab_id 仅关闭本进程经 new_tab_url 创建的后台标签（进程内登记，fail-closed：未登记的 id 直接拒绝、不发送任何命令）；与 reflex_steps/script/new_tab_url 互斥。",
+      "description": "浏览器工具：在活动标签（或 switch_tab_id 指定的在线标签，先 web_scan tabs_only=true 取 id）执行 JS `script`，返回结果与页面变化。每段脚本前自动注入 `__ga` helper：__ga.click(selector,{trusted,timeoutMs,intervalMs}) 受信 CDP 点击（唯一、可见、命中测试；内置自动等待直到可执行：timeoutMs 默认 1000，0 关闭，上限 30000；返回 attempts/waitedMs）；__ga.type(selector,text,{trusted,timeoutMs,intervalMs}) 受信输入（同样自动等待）；__ga.press(key) 白名单按键（Enter/Tab/Escape/Backspace/Delete/Arrow*/Space）；__ga.read(selector) 读文本；__ga.verify(condition)/__ga.wait(condition,timeoutMs)（condition 为 {type:'element_exists'|'text_contains'|'url_contains', value}）；__ga.shot() 截图（宿主落盘为路径）；__ga.sleep(ms)；__ga.cdp(calls) 受限 CDP；__ga.snapshot(opts) 输出穿透 open Shadow DOM 的紧凑语义树并带短 ref（`[ref=eN]`）。snapshot 参数：scope（默认 'page' | 'viewport' | CSS 选择器 | '@eN'）、includeText（默认 true）、maxNodes（默认 400，<=1000）、maxChars（默认 20000，<=50000）；返回 {version,scope,includeText,snapshot,refs,nodes,chars,truncated,totalNodes,omittedNodes,hint}。ref 存在页面会话 window.__gaSession 中，同一 document 内跨调用持续有效：web_scan(mode='semantic') 或之前任一次 __ga.snapshot() 产出的 `[ref=eN]`，可在后续 web_execute_js 调用里以 `@e1` / `e1` / `[ref=e1]` 传给 __ga.click/type/read/verify/wait；下一次 snapshot 会 version+1 并从 e1 重新编号；页面导航/刷新后旧 ref 抛 transient（code 为 ref_unknown / ref_detached）。click/type 会穿透 Shadow DOM 做命中测试、校验原生与继承的 aria-disabled、折行元素取可见面积最大的矩形，抛错带 `.kind`（transient 可重试 / permanent）与 `.code`（如 ref_unknown、ref_detached）；仅当 kind 为 transient 且 code 不是 ref_unknown 时才重试。多阶段流程用独占一行的 `// @ga-after-nav` 分段：宿主等待新文档就绪（<=3s），同源导航继续执行下一段（跨 `// @ga-after-nav` 阶段不保留 JS 变量），跨源导航报错。script 可用 ```javascript 代码块避免转义。new_tab_url 新建后台标签（忽略 script）；close_tab_id 仅关闭本进程经 new_tab_url 创建的后台标签（fail-closed），与 script/new_tab_url 互斥。当前页选择器已知时可合并多步执行；跳转到未知结构新页面后先 `web_scan`（或用 web_scan(mode='semantic') 拿 [ref=eN]）再操作，避免盲猜选择器。",
       "parameters": {
         "type": "object",
         "properties": {
           "new_tab_url": {
             "type": "string",
-            "description": "[可选] 带主机名的完整 http(s) URL（例如 https://example.com/）。仅校验 http/https 协议和主机名是否存在。通过扩展 tabs.create 命令新建后台标签，不附加、不切换任何已有标签；设置时忽略 script"
+            "description": "[可选] 带主机名的完整 http(s) URL（例如 https://example.com/）。仅校验 http/https 协议和主机名是否存在；本地 file:// 文件请先起本地 HTTP 服务（如 python -m http.server 8000）再以 http://127.0.0.1:8000/... 打开。通过扩展 tabs.create 命令新建后台标签，不附加、不切换任何已有标签；设置时忽略 script"
           },
           "close_tab_id": {
             "type": "string",
-            "description": "[可选，与 reflex_steps/script/new_tab_url 互斥] new_tab_url 返回的数字 tab id。仅关闭本进程经 new_tab_url 创建的后台标签（进程内登记，fail-closed：未登记的 id 直接拒绝、不发送任何命令），随后经 CDP 探针核验精确消失（Page.close + Runtime.evaluate 'No tab with id' 是唯一消失证据）。绝不触碰 exp_* 或任何未登记标签"
+            "description": "[可选，与 script/new_tab_url 互斥] new_tab_url 返回的数字 tab id。仅关闭本进程经 new_tab_url 创建的后台标签（进程内登记，fail-closed：未登记 id 不发任何命令直接拒绝），随后用 CDP 探针确认精确消失（Page.close + Runtime.evaluate 'No tab with id' 才算消失）。绝不触碰 exp_* 链接或未登记标签。"
           },
           "script": {
             "type": "string",
-            "description": "[Optional] JS代码或路径。为免转义建议留空，改用正文代码块（与此参数互斥）"
+            "description": "[主要参数] JS 代码或脚本文件路径。自动注入 __ga helper；多阶段用独占行 `// @ga-after-nav` 分段；回复中优先用 ```javascript 代码块。web_scan(mode='semantic') 或之前 snapshot 产出的 ref（@eN）在同一 document 内跨调用有效；"
           },
           "save_to_file": {
             "type": "string",
@@ -270,20 +373,7 @@
           },
           "switch_tab_id": {
             "type": "string",
-            "description": "可选的标签页 ID，切换到该标签页执行；使用 reflex_steps 时必须显式提供"
-          },
-          "reflex_steps": {
-            "type": "array",
-            "items": {
-              "type": "object"
-            },
-            "description": "[与 script/new_tab_url 互斥] Reflex 白名单步骤批处理：通过固定内部 CDP/JS 模板在显式 switch_tab_id 指定的在线 ext_ws 标签执行（禁止默认会话回退，不执行调用方 JS）。步骤格式 {action,params?,pre?,post?}：click{selector}（selector 必须唯一命中一个元素且未禁用，否则明确报错；先 scrollIntoView 再可信 CDP 鼠标；中心须在视口内且命中测试未被遮挡，否则明确报错）；type{selector,text}（selector 必须唯一命中一个可编辑且未禁用/只读元素；text 必填非空且<=500字符；可信 CDP 点击+insertText）；press{key}（key ∈ Enter/Tab/Escape/Backspace/Delete/ArrowUp/ArrowDown/ArrowLeft/ArrowRight/Space，无 selector；可信 CDP Input.dispatchKeyEvent rawKeyDown+keyDown(+text)+keyUp，绝不用页面内合成 KeyboardEvent；Enter 带 text 回车符 CR，Space 为 key=' '/text=' '；结果含 active_element 焦点证据）；read{selector}（selector 必须唯一命中一个元素；textContent trim<=2000，含显式 truncated 标记；缺失或歧义明确报错）；observe{}（url/title/ready/text<=4000/events:页内收集器在本批次记录的事件名字符串数组，无事件为空数组）；verify{condition}；wait{type:'selector'|'text'|'url_contains'|'event',value,timeout_ms? 严格整数 1..30000 默认5000}（type 'event' 已支持：页内收集器记录到 name===value 的事件即通过；等待超时明确失败；value 必填非空）；turbo{ops:[{op:'click'|'set_text'|'get_text',selector,text?}] 1..16 项，页面内合成事件非可信 CDP；每个 selector 必须唯一命中一个元素（缺失/歧义明确报错）；click 拒绝禁用元素；set_text 必须提供 text 键（可为空串）且目标须为可编辑、未禁用、非只读的 input/textarea/contenteditable；get_text 拒绝缺失/歧义并返回<=2000 及显式 truncated 标记；未知 op 明确报错}；{action:'shot',params:{}} viewport-only 截图，走固定 CDP Page.captureScreenshot 模板（绝不发送 captureBeyondViewport/full_page）；服务端每次调用生成 per-run 证据 id（R<HHMMSS>-<6hex>，调用方不可传入），PNG 保存至 temp/reflex_evidence/<run_id>/shots/ 并追加 temp/reflex_evidence/<run_id>/evidence.jsonl；返回 {shot:true, path, bytes, width, height, ms, full_page:false}，顶层另含 run_id 与 shots 列表 [{seq,path,bytes,width,height,ms,error?}]；结果中绝不含 base64；任何捕获/解码/校验/落盘失败均使该步骤明确失败（首败即停）。condition={type:'text_contains'|'text_not_contains'|'element_exists'|'element_missing'|'url_contains'|'event_fired',value}（value 必填非空且<=500字符；type 'event_fired' 已支持：value 为事件名，页内收集器已记录即 ok）。上限32步；selector<=300字符（非空白）；text<=500字符（type 的 text 必填非空）；未知 action/键/参数在任何执行前拒绝；navigate 禁止。首个失败步骤即停（verify ok=false 算失败）；任一步后检测到导航也立即停：同源=>status 'stopped'，跨 origin=>status 'error'（剩余步骤不执行，需在新页面重新调用）。返回 {status:'success'|'failed'|'stopped'|'error', mode:'reflex_steps', tab_id, origin, steps_total, steps_completed, stopped_at, stop_reason, steps:[...], error?}；外层 status 不掩盖失败。"
-          },
-          "nav_policy": {
-            "type": "string",
-            "enum": ["halt", "continue"],
-            "default": "halt",
-            "description": "[可选，仅与 reflex_steps 同用] 批次在步骤后检测到导航时的策略。'halt'(默认)：行为不变——同源导航=>status 'stopped'（stop_reason 'navigation'），跨 origin=>status 'error'（stop_reason 'cross_origin_navigation'），剩余步骤不执行；需在新页面重新调用。'continue'：同源导航不停批——运行器确认【新文档】就绪（截止约3秒；无法确认=>停批，绝不把旧页面当作新页面），重置页面基线（url/origin/timeOrigin），重新注入焦点仿真+事件收集器，在该步骤记录 navigation:'continued'，并在【新页面】上继续执行剩余步骤；跨 origin 导航即使 continue 也立即报错（status 'error'，stop_reason 'cross_origin_navigation'）；step_failed/probe_failed 行为不变。非法值在任何执行前拒绝（status 'error'）。"
+            "description": "[可选] 执行前切换到的标签 ID；用 web_scan tabs_only=true 获取在线 id；省略则用当前默认会话。"
           }
         }
       }
@@ -397,6 +487,36 @@
         },
         "required": [
           "path"
+        ]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "context_search",
+      "description": "[LOCAL PATCH S context-pipeline / context_search] 检索上下文库(FTS5)：超出 10KB 的工具结果会被自动存入并返回 [context_pipeline] 信封(含 source=\"...\")，本工具按关键词检索完整内容。queries 为关键词短语列表；source 可填信封 label 或子串，省略搜本会话全部；库中只保存工具已返回并入库(>10KB)的结果片段，不含未读取的文件或未执行命令的输出；limit 每查询命中数(默认 4)；回复上限 9KB。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "queries": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "关键词短语列表；每项按词做 FTS5 检索(先 AND 后 OR)"
+          },
+          "source": {
+            "type": "string",
+            "description": "可选：信封 source=... 的 label(或片段)，只看该来源"
+          },
+          "limit": {
+            "type": "integer",
+            "description": "每查询命中数，1-20，默认 4"
+          }
+        },
+        "required": [
+          "queries"
         ]
       }
     }

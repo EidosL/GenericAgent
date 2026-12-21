@@ -232,14 +232,14 @@ def test_call_sites_use_helper():
     print('PASS (c2) baseline/settle/get_temp_texts/get_main_block all via helper')
 
 
-def test_execute_js_rich_user_script_stays_plain():
+def test_execute_js_rich_user_script_gets_helper_prelude():
     d = RecDriver()
     rr = simphtml.execute_js_rich('return 42', d, no_monitor=True)
     assert rr.get('status') == 'success' and rr.get('js_return') == 42
     assert len(d.calls) == 1, d.calls
-    assert d.calls[0][0] == 'return 42'
+    assert d.calls[0][0] == simphtml._GA_HELPERS_JS + '\nreturn 42'
     assert d.calls[0][1] is False, 'user-script RPC must NOT take the fast path'
-    print('PASS (c3) execute_js_rich(no_monitor): user script call has no skip kwarg')
+    print('PASS (c3) execute_js_rich(no_monitor): single RPC = helper prelude + user script')
 
 
 def test_execute_js_rich_full_visible_path():
@@ -253,7 +253,7 @@ def test_execute_js_rich_full_visible_path():
             kinds.append(('baseline', skip))
         elif '__wejTr' in js:
             kinds.append(('settle', skip))
-        elif js == 'return 42':
+        elif js.endswith('\nreturn 42'):
             kinds.append(('user', skip))
     assert ('baseline', True) in kinds, kinds
     assert ('settle', True) in kinds, kinds
@@ -271,8 +271,10 @@ def test_static_source_assertions():
     assert 'if skip_new_tab_grace: cmd["skipNewTabGrace"] = True' in tml
     # settle wired through the helper (audit item c)
     assert 'resp = _exec_js_maybe_skip_grace(driver, js)' in sh
-    # user-script path in execute_js_rich stays plain
-    assert 'response = driver.execute_js(script)' in sh
+    # user-script path in execute_js_rich injects helper; JSON cmd envelope stays plain
+    assert '_GA_HELPERS_JS + "\\n"' in sh
+    assert 'response = driver.execute_js(_code)' in sh
+    assert 'response = driver.execute_js(_script)' in sh
     print('PASS (d) static source: /link + remote + settle wiring present')
 
 
@@ -281,7 +283,7 @@ ALL = [test_local_ws_payload_propagation,
        test_link_server_handler_propagation,
        test_helper_duck_typing,
        test_call_sites_use_helper,
-       test_execute_js_rich_user_script_stays_plain,
+       test_execute_js_rich_user_script_gets_helper_prelude,
        test_execute_js_rich_full_visible_path,
        test_static_source_assertions]
 

@@ -180,12 +180,100 @@ def first_init_driver():
         if len(sess) > 0: break
         if i == 4: webbrowser.open("https://example.com")
 
-def web_scan(tabs_only=False, switch_tab_id=None, text_only=False, maxlen=35000):
+_WEB_SCAN_SEMANTIC_DEFAULTS = {"scope": "page", "include_text": True, "max_nodes": 400, "max_chars": 20000}
+
+
+def _web_scan_bool_arg(v, default):
+    if v is None: return default
+    if isinstance(v, str): return v.strip().lower() in ("1", "true", "yes", "y", "on")
+    return bool(v)
+
+
+def _web_scan_int_arg(name, raw, default, lo, hi):
+    if raw is None: return default, None
+    if isinstance(raw, bool):
+        return None, f"{name} must be an integer, got bool {raw!r}"
+    try:
+        if isinstance(raw, float) and not raw.is_integer(): raise ValueError(raw)
+        val = int(raw)
+    except (TypeError, ValueError):
+        return None, f"{name} must be an integer, got {raw!r}"
+    return max(lo, min(hi, val)), None
+
+
+def _web_scan_semantic_opts(scope=None, include_text=None, max_nodes=None, max_chars=None, maxlen=35000):
+    """web_scan(mode='semantic') 的 snake_case 参数 -> (helper opts, error)。
+    opts 用 __ga.snapshot 的 camelCase 键；数值先夹紧到范围，再与宿主 maxlen 取 min，
+    避免宿主层先截断语义文本。"""
+    nodes, err = _web_scan_int_arg("max_nodes", max_nodes, _WEB_SCAN_SEMANTIC_DEFAULTS["max_nodes"], 1, 1000)
+    if err: return None, err
+    chars, err = _web_scan_int_arg("max_chars", max_chars, _WEB_SCAN_SEMANTIC_DEFAULTS["max_chars"], 200, 50000)
+    if err: return None, err
+    try:
+        host_cap = int(maxlen)
+    except (TypeError, ValueError):
+        host_cap = 0
+    if host_cap > 0 and chars > host_cap: chars = host_cap
+    scope_norm = str(scope).strip() if scope is not None and str(scope).strip() else _WEB_SCAN_SEMANTIC_DEFAULTS["scope"]
+    inc_text = _web_scan_bool_arg(include_text, _WEB_SCAN_SEMANTIC_DEFAULTS["include_text"])
+    return {"scope": scope_norm, "includeText": inc_text, "maxNodes": nodes, "maxChars": chars}, None
+
+
+def _web_scan_semantic_result(sem, opts):
+    """归一化 simphtml.semantic_snapshot 的返回为 web_scan(mode='semantic') 结果 dict。"""
+    if not isinstance(sem, dict):
+        return {"status": "error", "mode": "semantic",
+                "error": f"semantic_snapshot returned {type(sem).__name__}, expected dict"}
+    if sem.get("status") == "error" or sem.get("ok") is False or sem.get("error"):
+        out = {"status": "error", "mode": "semantic"}
+        for k in ("error", "msg", "detail", "kind", "code", "version", "tab_id"):
+            if sem.get(k) is not None: out[k] = sem[k]
+        if "error" not in out and "msg" not in out: out["error"] = str(sem)[:500]
+        return out
+    out = {"status": "success", "mode": "semantic"}
+    for k in ("url", "title", "version", "scope", "includeText", "maxNodes", "maxChars"):
+        if sem.get(k) is not None: out[k] = sem[k]
+    out.setdefault("scope", opts.get("scope"))
+    out.setdefault("includeText", opts.get("includeText"))
+    out.setdefault("maxNodes", opts.get("maxNodes"))
+    out.setdefault("maxChars", opts.get("maxChars"))
+    for k in ("snapshot", "refs", "nodes", "chars", "truncated", "totalNodes", "omittedNodes", "tab_id"):
+        if k in sem: out[k] = sem[k]
+    if sem.get("hint"): out["hint"] = sem["hint"]
+    return out
+
+
+def web_scan(tabs_only=False, switch_tab_id=None, text_only=False, maxlen=35000,
+             mode=None, scope=None, include_text=None, max_nodes=None, max_chars=None):
     """获取当前页面的简化HTML内容和标签页列表。注意：简化过程会过滤边栏、浮动元素等非主体内容。
-    tabs_only: 仅返回标签页列表，不获取HTML内容（节省token）。
+    tabs_only: 仅返回标签页列表，不获取HTML内容（节省token）；此时忽略 mode 与 semantic 参数。
     switch_tab_id: 可选参数，如果提供，则在扫描前切换到该标签页。
+    mode: "html"（默认，旧行为逐字节不变）或 "semantic"（语义快照，带 [ref=eN]，后续 web_execute_js 可直接 @eN）。
+    scope/include_text/max_nodes/max_chars: 仅 semantic 模式有效；与 mode="html" 同传会返回参数错误。
     应当多用execute_js，少全量观察html"""
     global driver
+    mode_norm = "html" if mode is None else str(mode).strip().lower()
+    sem_opts = None
+    if not tabs_only:
+        if mode_norm not in ("html", "semantic"):
+            return {"status": "error", "mode": "bad_param",
+                    "error": f"非法 mode {mode!r}：只支持 'html'（默认）或 'semantic'",
+                    "got": str(mode)[:80]}
+        sem_only = [name for name, val in (("scope", scope), ("include_text", include_text),
+                                           ("max_nodes", max_nodes), ("max_chars", max_chars)) if val is not None]
+        if mode_norm == "html":
+            if sem_only:
+                return {"status": "error", "mode": "bad_param",
+                        "error": f"{'/'.join(sem_only)} 仅在 mode='semantic' 时有效；mode='html' 保持原 HTML 输出不动",
+                        "params": sem_only}
+        else:
+            if text_only:
+                return {"status": "error", "mode": "bad_param",
+                        "error": "mode='semantic' 时不能传 text_only=true；文本由 include_text/scope 控制"}
+            sem_opts, err = _web_scan_semantic_opts(scope=scope, include_text=include_text,
+                                                    max_nodes=max_nodes, max_chars=max_chars, maxlen=maxlen)
+            if err:
+                return {"status": "error", "mode": "bad_param", "error": err}
     try:
         if driver is None: first_init_driver()
         sessions = driver.get_all_sessions()
@@ -207,6 +295,10 @@ def web_scan(tabs_only=False, switch_tab_id=None, text_only=False, maxlen=35000)
         }
         if not tabs_only: 
             import simphtml
+            if mode_norm == "semantic":
+                sem = simphtml.semantic_snapshot(driver, sem_opts)
+                result.update(_web_scan_semantic_result(sem, sem_opts))
+                return result
             importlib.reload(simphtml); result["content"] = simphtml.get_html(driver, cutlist=True, maxchars=maxlen, text_only=text_only)
             if text_only: result['content'] = smart_format(result['content'], max_str_len=maxlen//3, omit_str='\n\n[omitted long content]\n\n')
         return result
@@ -246,7 +338,7 @@ def _new_tab_via_extension_bridge(url):
     u = (url or '').strip()
     parsed = urlparse(u)
     if parsed.scheme not in ('http', 'https') or not parsed.netloc:
-        return {"status": "error", "msg": "new_tab_url 必须是带主机名的完整 http/https URL"}
+        return {"status": "error", "msg": "new_tab_url 必须是带主机名的完整 http/https URL；本地文件请先起本地 HTTP 服务（如 python -m http.server 8000），再用 http://127.0.0.1:8000/... 打开"}
     global driver
     if driver is None: first_init_driver()
     sessions = driver.get_all_sessions()
@@ -412,1038 +504,25 @@ def _close_owned_tab_via_extension_bridge(tab_id):
             "closed": False, "verified_gone": False, "probe_state": state,
             "evidence": str(evidence)[:300], "registry_retained": True}
 
-# ===================== Reflex 步骤模式（A 边界） =====================
-# 复用现有扩展桥 cmd:batch + 固定 CDP/JS 模板；调用方只提供白名单动作参数，
-# 不下发任意 JS。所有步骤必须在调用方显式指定的 ext_ws 标签上执行，禁止回退。
-import os, re  # 块内自足：离线测试 exec 本块时依赖这两个名字
-_REFLEX_MAX_STEPS = 32
-_REFLEX_SELECTOR_MAX = 300
-_REFLEX_TEXT_MAX = 500
-_REFLEX_TURBO_MAX_OPS = 16
-_REFLEX_WAIT_TIMEOUT_MAX = 30000
-_REFLEX_ACTIONS = ("click", "type", "press", "read", "observe", "verify", "wait", "turbo", "shot")
-_REFLEX_CONDITION_TYPES = ("text_contains", "text_not_contains", "element_exists",
-                           "element_missing", "url_contains", "event_fired")
-_REFLEX_WAIT_TYPES = ("selector", "text", "url_contains", "event")
-_REFLEX_WAIT_CTYPE = {"selector": "element_exists", "text": "text_contains", "event": "event_fired"}
-_REFLEX_TURBO_OPS = ("click", "set_text", "get_text")
-# press 白名单（公共键名）+ CDP dispatchKeyEvent 定义：公共键 -> (CDP key, code, 虚拟键码, text)
-# Enter/Space 带 text（触发浏览器默认行为：提交/插入空格）；其余键 text=None（纯导航/编辑键）。
-_REFLEX_PRESS_KEYS = ("Enter", "Tab", "Escape", "Backspace", "Delete",
-                      "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Space")
-_REFLEX_KEY_DEFS = {
-    "Enter": ("Enter", "Enter", 13, "\r"),
-    "Tab": ("Tab", "Tab", 9, None),
-    "Escape": ("Escape", "Escape", 27, None),
-    "Backspace": ("Backspace", "Backspace", 8, None),
-    "Delete": ("Delete", "Delete", 46, None),
-    "ArrowUp": ("ArrowUp", "ArrowUp", 38, None),
-    "ArrowDown": ("ArrowDown", "ArrowDown", 40, None),
-    "ArrowLeft": ("ArrowLeft", "ArrowLeft", 37, None),
-    "ArrowRight": ("ArrowRight", "ArrowRight", 39, None),
-    "Space": (" ", "Space", 32, " "),
-}
-
-
-class _ReflexError(Exception):
-    pass
-
-
-def _rs_validate_selector(sel):
-    if not isinstance(sel, str) or not sel.strip() or len(sel) > _REFLEX_SELECTOR_MAX:
-        raise _ReflexError(f"bad selector (must be non-empty string <= {_REFLEX_SELECTOR_MAX} chars): {sel!r}")
-    return sel
-
-
-def _rs_validate_text(t, allow_empty=False):
-    if not isinstance(t, str) or len(t) > _REFLEX_TEXT_MAX:
-        raise _ReflexError(f"bad text (must be string <= {_REFLEX_TEXT_MAX} chars): {str(t)[:80]!r}")
-    if not allow_empty and not t:
-        raise _ReflexError(f"bad text (must be a non-empty string <= {_REFLEX_TEXT_MAX} chars)")
-    return t
-
-
-def _rs_validate_cond(cond):
-    if not isinstance(cond, dict):
-        raise _ReflexError(f"condition must be an object: {cond!r}")
-    extra = set(cond) - {"type", "value"}
-    if extra:
-        raise _ReflexError(f"unsupported condition keys: {sorted(extra)}")
-    ctype = cond.get("type")
-    if ctype not in _REFLEX_CONDITION_TYPES:
-        raise _ReflexError(f"unknown condition type: {ctype!r} (allowed: {list(_REFLEX_CONDITION_TYPES)})")
-    v = cond.get("value")
-    if ctype in ("element_exists", "element_missing"):
-        _rs_validate_selector(v)
-    else:
-        _rs_validate_text(v)
-    return cond
-
-
-def _rs_validate_timeout(v):
-    if isinstance(v, bool) or not isinstance(v, int) or not (1 <= v <= _REFLEX_WAIT_TIMEOUT_MAX):
-        raise _ReflexError(f"bad timeout_ms (must be integer 1..{_REFLEX_WAIT_TIMEOUT_MAX}): {v!r}")
-    return v
-
-
-def _rs_validate_turbo_ops(ops):
-    if not isinstance(ops, list) or not (1 <= len(ops) <= _REFLEX_TURBO_MAX_OPS):
-        raise _ReflexError(f"turbo: 'ops' must be a list of 1..{_REFLEX_TURBO_MAX_OPS} items")
-    for i, op in enumerate(ops):
-        if not isinstance(op, dict):
-            raise _ReflexError(f"turbo op[{i}] must be an object")
-        extra = set(op) - {"op", "selector", "text"}
-        if extra:
-            raise _ReflexError(f"turbo op[{i}]: unsupported keys {sorted(extra)}")
-        kind = op.get("op")
-        if kind not in _REFLEX_TURBO_OPS:
-            raise _ReflexError(f"turbo op[{i}]: op not in whitelist {list(_REFLEX_TURBO_OPS)}: {kind!r}")
-        _rs_validate_selector(op.get("selector"))
-        if kind == "set_text":
-            if "text" not in op:
-                raise _ReflexError(f"turbo op[{i}]: missing params ['text']")
-            _rs_validate_text(op["text"], allow_empty=True)
-        elif "text" in op:
-            raise _ReflexError(f"turbo op[{i}]: 'text' is only allowed for set_text")
-    return ops
-
-
-def _rs_validate_step(i, step):
-    if not isinstance(step, dict):
-        raise _ReflexError(f"step[{i}] must be an object")
-    extra = set(step) - {"action", "params", "pre", "post"}
-    if extra:
-        raise _ReflexError(f"step[{i}]: unsupported keys {sorted(extra)}")
-    name = step.get("action")
-    if name == "navigate":
-        raise _ReflexError(f"step[{i}]: action 'navigate' is forbidden in reflex_steps")
-    if name not in _REFLEX_ACTIONS:
-        raise _ReflexError(f"step[{i}]: action not in whitelist {list(_REFLEX_ACTIONS)}: {name!r}")
-    params = step.get("params", {})
-    if params is None:
-        params = {}
-    if not isinstance(params, dict):
-        raise _ReflexError(f"step[{i}]: params must be an object")
-
-    def _keys(allowed, required=()):
-        ex = set(params) - set(allowed)
-        if ex:
-            raise _ReflexError(f"step[{i}] {name}: unsupported params {sorted(ex)}")
-        miss = [k for k in required if k not in params]
-        if miss:
-            raise _ReflexError(f"step[{i}] {name}: missing params {miss}")
-
-    if name == "click":
-        _keys(("selector",), ("selector",))
-        _rs_validate_selector(params["selector"])
-    elif name == "type":
-        _keys(("selector", "text"), ("selector", "text"))
-        _rs_validate_selector(params["selector"])
-        _rs_validate_text(params["text"])
-    elif name == "press":
-        _keys(("key",), ("key",))
-        k = params["key"]
-        if not isinstance(k, str):
-            raise _ReflexError(f"step[{i}] press: key must be a string: {k!r}")
-        if k not in _REFLEX_PRESS_KEYS:
-            raise _ReflexError(f"step[{i}] press: key not in whitelist {list(_REFLEX_PRESS_KEYS)}: {k!r}")
-    elif name == "read":
-        _keys(("selector",), ("selector",))
-        _rs_validate_selector(params["selector"])
-    elif name == "observe":
-        _keys(())
-    elif name == "verify":
-        _keys(("condition",), ("condition",))
-        _rs_validate_cond(params["condition"])
-    elif name == "wait":
-        _keys(("type", "value", "timeout_ms"), ("type", "value"))
-        wtype = params["type"]
-        if wtype not in _REFLEX_WAIT_TYPES:
-            raise _ReflexError(f"step[{i}] wait: type not in whitelist {list(_REFLEX_WAIT_TYPES)}: {wtype!r}")
-        if wtype == "selector":
-            _rs_validate_selector(params["value"])
-        else:
-            _rs_validate_text(params["value"])
-        if "timeout_ms" in params:
-            _rs_validate_timeout(params["timeout_ms"])
-    elif name == "turbo":
-        _keys(("ops",), ("ops",))
-        _rs_validate_turbo_ops(params["ops"])
-    elif name == "shot":
-        _keys(())
-    if "pre" in step:
-        _rs_validate_cond(step["pre"])
-    if "post" in step:
-        _rs_validate_cond(step["post"])
-    return step
-
-
-def _rs_parse_steps(raw):
-    if isinstance(raw, str):
-        try:
-            raw = json.loads(raw)
-        except Exception as e:
-            raise _ReflexError(f"reflex_steps JSON parse failed: {e}")
-    if not isinstance(raw, list) or not raw:
-        raise _ReflexError("reflex_steps must be a non-empty list")
-    if len(raw) > _REFLEX_MAX_STEPS:
-        raise _ReflexError(f"too many steps: {len(raw)} > {_REFLEX_MAX_STEPS}")
-    return [_rs_validate_step(i, st) for i, st in enumerate(raw)]
-
-
-def _rs_cdp(method, params):
-    return {"cmd": "cdp", "method": method, "params": params or {}}
-
-
-def _rs_batch(driver, tab_id, commands, timeout=20):
-    envelope = {"cmd": "batch", "tabId": int(tab_id), "commands": commands}
-    try:
-        resp = driver.execute_js(json.dumps(envelope, ensure_ascii=False), timeout=timeout,
-                                 session_id=str(tab_id), allow_fallback=False)
-    except Exception as e:
-        err = _ReflexError(f"cdp batch failed on tab {tab_id}: {e}")
-        err.partial_n = len(e.args[0]) if e.args and isinstance(e.args[0], list) else None
-        raise err
-    if not isinstance(resp, dict) or 'data' not in resp:
-        raise _ReflexError(f"session unavailable/no response on tab {tab_id} (no fallback): {str(resp)[:200]}")
-    data = resp.get('data')
-    if not isinstance(data, list) or len(data) != len(commands):
-        raise _ReflexError(f"unexpected batch response on tab {tab_id}: {str(data)[:300]}")
-    return data
-
-
-def _rs_eval(driver, tab_id, expr, timeout=20):
-    res = _rs_batch(driver, tab_id, [_rs_cdp("Runtime.evaluate", {
-        "expression": expr, "returnByValue": True, "awaitPromise": True})], timeout=timeout)[0]
-    msg = _rs_page_exception_msg(res)
-    if msg:
-        raise _ReflexError(msg)
-    return (res.get('result') or {}).get('value')
-
-
-def _rs_page_exception_msg(res):
-    """从单条 Runtime.evaluate 结果提取页级异常消息；无异常返回 None。"""
-    if not isinstance(res, dict):
-        raise _ReflexError(f"bad Runtime.evaluate result: {str(res)[:200]}")
-    if 'exceptionDetails' in res:
-        d = res.get('exceptionDetails') or {}
-        ex = d.get('exception') or {}
-        msg = ex.get('description') or d.get('text') or str(d)
-        return f"page JS exception: {str(msg)[:300]}"
-    return None
-
-
-_RS_INFO_EXPR = ("(()=>JSON.stringify({url:location.href,origin:location.origin,"
-                 "title:document.title,ready:document.readyState,timeOrigin:performance.timeOrigin,"
-                 "text:(document.body?document.body.innerText:'').slice(0,4000)}))()")
-
-
-def _rs_info(driver, tab_id):
-    raw = _rs_eval(driver, tab_id, _RS_INFO_EXPR)
-    try:
-        info = json.loads(raw)
-    except Exception:
-        raise _ReflexError(f"bad page info payload: {str(raw)[:200]}")
-    if not isinstance(info, dict) or not isinstance(info.get('origin'), str) or not isinstance(info.get('url'), str):
-        raise _ReflexError("page info missing url/origin")
-    return info
-
-
-def _rs_setup(driver, tab_id):
-    """批次 setup：info0 + focusEmu + 事件收集器注入合并为单次 batch RPC（3→1）。
-    语义保持：子命令顺序执行、首个失败即停（background.js handleBatch 顺序语义）、
-    失败归因（stage 属性 + 错误消息前缀）与旧三次串行 RPC 路径逐一对应：
-      cmd0 info0    -> probe_failed / "initial page probe failed"
-      cmd1 focus    -> probe_failed / "focus emulation setup failed"
-      cmd2 collector-> event_collector_failed / "event collector injection failed"
-    """
-    cmds = [_rs_cdp("Runtime.evaluate", {
-                "expression": _RS_INFO_EXPR, "returnByValue": True, "awaitPromise": True}),
-            _rs_cdp("Emulation.setFocusEmulationEnabled", {"enabled": True}),
-            # 事件能力：注入只读 DOM 事件收集器（固定模板、幂等、fail-closed），
-            # 为后续 wait(event) / verify(event_fired) 提供真实页面事件源
-            _rs_cdp("Runtime.evaluate", {
-                "expression": _RS_EVENT_COLLECTOR_JS, "returnByValue": True,
-                "awaitPromise": True})]
-    stages = [("probe_failed", "initial page probe failed"),
-              ("probe_failed", "focus emulation setup failed"),
-              ("event_collector_failed", "event collector injection failed")]
-    try:
-        R = _rs_batch(driver, tab_id, cmds)
-    except _ReflexError as e:
-        # CDP 级 reject：handleBatch 顺序执行，失败时携带已完成前缀 → 按前缀长度归因
-        n = getattr(e, "partial_n", None)
-        stage, prefix = stages[n] if isinstance(n, int) and 0 <= n <= 2 else stages[0]
-        e.stage = stage
-        e.args = (f"{prefix}: {e.args[0]}",) + tuple(e.args[1:])
-        raise
-    for i, (stage, prefix) in enumerate(stages):
-        msg = _rs_page_exception_msg(R[i])
-        if msg:
-            err = _ReflexError(f"{prefix}: {msg}")
-            err.stage = stage
-            raise err
-    raw = R[0].get('result') or {}
-    try:
-        info = json.loads(raw.get('value'))
-    except Exception:
-        err = _ReflexError(f"initial page probe failed: bad page info payload: {str(raw.get('value'))[:200]}")
-        err.stage = "probe_failed"
-        raise err
-    if not isinstance(info, dict) or not isinstance(info.get('origin'), str) or not isinstance(info.get('url'), str):
-        err = _ReflexError("initial page probe failed: page info missing url/origin")
-        err.stage = "probe_failed"
-        raise err
-    return info
-
-
-_RS_COND_JS = ("(function(c){"
-               "if(c.type==='element_exists')return !!document.querySelector(c.value);"
-               "if(c.type==='element_missing')return !document.querySelector(c.value);"
-               "if(c.type==='url_contains')return location.href.indexOf(c.value)>=0;"
-               "if(c.type==='event_fired')return (window.__reflexEvents||[]).some(function(e){return e&&e.name===c.value;});"
-               "const b=document.body?document.body.innerText:'';"
-               "if(c.type==='text_contains')return b.indexOf(c.value)>=0;"
-               "if(c.type==='text_not_contains')return b.indexOf(c.value)<0;"
-               "throw new Error('unsupported condition: ' + c.type);})(%s)")
-
-_RS_WAIT_JS = ("(new Promise((resolve)=>{const spec=%s;const t0=Date.now();"
-               "if(spec.type==='element_exists'||spec.type==='element_missing'){document.querySelector(spec.value);}"
-               "const done=(ok)=>resolve({ok:ok,waited_ms:Date.now()-t0});"
-               "const check=()=>{try{"
-               "if(spec.type==='element_exists')return !!document.querySelector(spec.value);"
-               "if(spec.type==='element_missing')return !document.querySelector(spec.value);"
-               "if(spec.type==='event_fired')return (window.__reflexEvents||[]).some(function(e){return e&&e.name===spec.value;});"
-               "const b=document.body?document.body.innerText:'';"
-               "if(spec.type==='text_contains')return b.includes(spec.value);"
-               "if(spec.type==='text_not_contains')return !b.includes(spec.value);"
-               "throw new Error('unsupported wait condition: ' + spec.type);}catch(e){"
-               "if(String(e && e.message || e).indexOf('unsupported wait condition') === 0) throw e; return false;}};"
-               "if(check())return done(true);"
-               "let mo=null;try{mo=new MutationObserver(()=>{if(check()){if(mo)mo.disconnect();done(true);}});"
-               "mo.observe(document.documentElement,{childList:true,subtree:true,characterData:true,attributes:true});}catch(e){}"
-               "const iv=setInterval(()=>{if(check()){if(mo)mo.disconnect();clearInterval(iv);clearTimeout(to);done(true);}},100);"
-               "const to=setTimeout(()=>{if(mo)mo.disconnect();clearInterval(iv);done(false);},spec.timeout_ms);"
-               "}))")
-
-# 固定内部模板：只读 DOM 事件收集器（语义镜像 ga_reflex_runner._EVENT_COLLECTOR_SCRIPT，
-# 桥内自持以免依赖 runner 模块）。wait(type='event') / verify(event_fired) 依赖它提供
-# 真实页面事件源，而非页面自备的 window.__reflexEvents：
-# - 不覆盖页面已提供的 window.__reflexEvents（与页面自定义事件名共存）；
-# - window capture 阶段监听固定白名单事件名，记录 {name,t}，cap 500；
-# - 每条记录后 bump documentElement 的 data-ga-reflex-events 属性，唤醒
-#   _RS_WAIT_JS 的 MutationObserver（observe documentElement attributes:true），
-#   使自身不改 DOM 的页面也能被 wait(event) 唤醒解析；
-# - 所有分支 try/catch，收集器永不可破坏页面；__gaReflexCollector 保证幂等。
-_RS_EVENT_COLLECTOR_JS = ("(() => {"
-                          "  try {"
-                          "    if (!window.__reflexEvents) { window.__reflexEvents = []; }"
-                          "    if (window.__gaReflexCollector) { return; }"
-                          "    window.__gaReflexCollector = true;"
-                          "    var names = ['click', 'dblclick', 'contextmenu', 'mousedown', 'mouseup',"
-                          "      'mouseover', 'mouseout', 'pointerdown', 'pointerup', 'keydown', 'keyup',"
-                          "      'input', 'change', 'submit', 'focus', 'focusin', 'blur', 'focusout',"
-                          "      'scroll', 'load', 'error', 'unhandledrejection', 'hashchange', 'popstate',"
-                          "      'touchstart', 'touchend', 'dragstart', 'dragend', 'transitionend',"
-                          "      'animationend'];"
-                          "    function record(type) {"
-                          "      try {"
-                          "        var ev = window.__reflexEvents;"
-                          "        if (!ev || typeof ev.push !== 'function') {"
-                          "          ev = window.__reflexEvents = [];"
-                          "        }"
-                          "        ev.push({ name: type, t: Date.now() });"
-                          "        if (ev.length > 500) { ev.splice(0, ev.length - 500); }"
-                          "        if (document.documentElement) {"
-                          "          document.documentElement.setAttribute('data-ga-reflex-events',"
-                          "            String(ev.length));"
-                          "        }"
-                          "      } catch (e) { /* recorder must never break the page */ }"
-                          "    }"
-                          "    for (var i = 0; i < names.length; i++) {"
-                          "      try {"
-                          "        window.addEventListener(names[i], function (e) {"
-                          "          record(e && e.type ? String(e.type) : 'unknown');"
-                          "        }, true);"
-                          "      } catch (e) { /* unsupported event name: skip */ }"
-                          "    }"
-                          "  } catch (e) { /* recorder must never break the page */ }"
-                          "})();")
-
-# Fixed template: read event names recorded by the page-side collector
-# (window.__reflexEvents). Mirrors upstream Reflex cdp.event_names():
-# "(window.__reflexEvents?window.__reflexEvents.map(e=>e.name):[])" -> a list
-# of event-name strings; [] when nothing was recorded. JSON round-trip per the
-# GA fixed-template convention. Never any caller-supplied JS.
-_RS_EVENT_NAMES_JS = ("(function(){var a=[];try{a=(window.__reflexEvents||[])"
-                      ".map(function(e){return e&&e.name;})"
-                      ".filter(function(n){return typeof n==='string';});}"
-                      "catch(err){a=[];}"
-                      "return JSON.stringify(a);})()")
-
-_RS_TURBO_JS = ("(() => {"
-                "const ops = %s; const out = { ok: false, stopped_at_op: -1, results: [] };"
-                "for (let i = 0; i < ops.length; i++) {"
-                "  const op = ops[i]; const sel = op.selector;"
-                "  try {"
-                "    if (op.op === 'click') {"
-                "      if (!sel) throw new Error('missing selector');"
-                "      const els = document.querySelectorAll(sel);"
-                "      if (!els.length) throw new Error('element not found: ' + sel);"
-                "      if (els.length > 1) throw new Error('selector ambiguous (' + els.length + ' elements): ' + sel);"
-                "      const el = els[0];"
-                "      if (el.disabled || el.getAttribute('aria-disabled') === 'true') throw new Error('element is disabled: ' + sel);"
-                "      if (typeof el.click === 'function') el.click(); else el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window }));"
-                "      out.results.push({ index: i, op: 'click', selector: sel, synthetic: true });"
-                "    } else if (op.op === 'set_text') {"
-                "      if (!sel) throw new Error('missing selector');"
-                "      const els = document.querySelectorAll(sel);"
-                "      if (!els.length) throw new Error('element not found: ' + sel);"
-                "      if (els.length > 1) throw new Error('selector ambiguous (' + els.length + ' elements): ' + sel);"
-                "      const el = els[0];"
-                "      if (el.disabled || el.getAttribute('aria-disabled') === 'true') throw new Error('element is disabled: ' + sel);"
-                "      if (el.readOnly || el.getAttribute('aria-readonly') === 'true') throw new Error('element is read-only: ' + sel);"
-                "      const isInput = el.tagName === 'INPUT', isTextarea = el.tagName === 'TEXTAREA';"
-                "      if (isInput) { const t = (el.getAttribute('type') || 'text').toLowerCase(); if (['button','submit','reset','checkbox','radio','file','hidden','image','range','color'].indexOf(t) >= 0) throw new Error('input is not text-editable: ' + sel); }"
-                "      const editable = (isInput || isTextarea) ? !el.disabled && !el.readOnly : !!el.isContentEditable;"
-                "      if (!editable) throw new Error('element is not editable: ' + sel);"
-                "      const text = String(op.text ?? '');"
-                "      if (el.focus) el.focus();"
-                "      if (isInput || isTextarea) { el.value = text; } else { el.textContent = text; }"
-                "      el.dispatchEvent(new Event('input', { bubbles: true }));"
-                "      el.dispatchEvent(new Event('change', { bubbles: true }));"
-                "      out.results.push({ index: i, op: 'set_text', selector: sel, typed_len: text.length });"
-                "    } else if (op.op === 'get_text') {"
-                "      if (!sel) throw new Error('missing selector');"
-                "      const els = document.querySelectorAll(sel);"
-                "      if (!els.length) throw new Error('element not found: ' + sel);"
-                "      if (els.length > 1) throw new Error('selector ambiguous (' + els.length + ' elements): ' + sel);"
-                "      const el = els[0];"
-                "      const full = String(el.textContent || '').trim();"
-                "      const text = full.slice(0, 2000);"
-                "      out.results.push({ index: i, op: 'get_text', selector: sel, text: text, truncated: full.length > 2000 });"
-                "    } else { throw new Error('unsupported op: ' + op.op); }"
-                "  } catch (e) {"
-                "    out.results.push({ index: i, op: op.op, selector: sel, error: String(e && e.message ? e.message : e) });"
-                "    out.stopped_at_op = i; out.error = String(e && e.message ? e.message : e); return out;"
-                "  }"
-                "}"
-                "out.ok = true; return out;"
-                "})()")
-
-
-def _rs_rect_payload(driver, tab_id, sel):
-    expr = ("(async()=>{const sel=%s;"
-            "const els=document.querySelectorAll(sel);"
-            "if(!els.length)return JSON.stringify({ok:false,reason:'not_found'});"
-            "if(els.length>1)return JSON.stringify({ok:false,reason:'ambiguous',count:els.length});"
-            "const el=els[0];"
-            "const tag=el.tagName;const it=tag==='INPUT'?(el.getAttribute('type')||'text').toLowerCase():'';"
-            "const disabled=!!(el.disabled||el.getAttribute('aria-disabled')==='true');"
-            "const readonly=!!(el.readOnly||el.getAttribute('aria-readonly')==='true');"
-            "const textual=['button','submit','reset','checkbox','radio','file','hidden','image','range','color'].indexOf(it)<0;"
-            "const textCtl=tag==='INPUT'?textual:(tag==='TEXTAREA');"
-            "const editable=textCtl?(!disabled&&!readonly):!!el.isContentEditable;"
-            "if(disabled)return JSON.stringify({ok:false,reason:'disabled'});"
-            "el.scrollIntoView({block:'center',inline:'center',behavior:'instant'});"
-            "void el.offsetWidth;"
-            "await new Promise(r=>setTimeout(r, 30));"
-            "const r=el.getBoundingClientRect();const vw=window.innerWidth,vh=window.innerHeight;"
-            "const x=r.x+r.width/2,y=r.y+r.height/2;"
-            "const base={x:x,y:y,w:r.width,h:r.height,vw:vw,vh:vh,disabled:disabled,readonly:readonly,editable:!!editable};"
-            "if(!(r.width>0&&r.height>0))return JSON.stringify(Object.assign({},base,{ok:false,reason:'zero_size'}));"
-            "if(!(x>=0&&y>=0&&x<vw&&y<vh))return JSON.stringify(Object.assign({},base,{ok:false,reason:'out_of_viewport'}));"
-            "const hit=document.elementFromPoint(x,y);"
-            "const hitDesc=hit?(hit.tagName.toLowerCase()+(hit.id?'#'+hit.id:'')+(hit.className&&typeof hit.className==='string'&&hit.className.trim()?'.'+hit.className.trim().split(/\\s+/).join('.'):'')):null;"
-            "if(!hit||!(hit===el||el.contains(hit)))return JSON.stringify(Object.assign({},base,{ok:false,reason:'obscured',hit:hitDesc}));"
-            "return JSON.stringify(Object.assign({},base,{ok:true,hit:hitDesc}));})()") % json.dumps(sel)
-    raw = _rs_eval(driver, tab_id, expr)
-    try:
-        data = json.loads(raw) if raw else None
-    except Exception:
-        raise _ReflexError(f"bad rect payload: {str(raw)[:200]}")
-    if not isinstance(data, dict) or not data:
-        raise _ReflexError(f"bad rect payload: {str(raw)[:200]}")
-    return data
-
-
-def _rs_rect_raise(sel, data, hover=None):
-    """reason -> error text mapping (unchanged messages). hover=None => no
-    hover fallback was attempted; otherwise evidence is appended."""
-    reason = data.get("reason")
-    note = ""
-    if hover is not None:
-        note = (f" [hover fallback tried: anchor src={hover.get('anchor_src')} "
-                f"anchor={hover.get('anchor')}, after_ok={hover.get('after_ok')}]")
-    if reason == "not_found":
-        raise _ReflexError(f"element not found: {sel}{note}")
-    if reason == "ambiguous":
-        raise _ReflexError(f"selector ambiguous ({data.get('count')} elements): {sel}{note}")
-    if reason == "disabled":
-        raise _ReflexError(f"element is disabled: {sel}{note}")
-    if reason == "zero_size":
-        raise _ReflexError(f"element has zero size (w={data.get('w')}, h={data.get('h')}): {sel}{note}")
-    if reason == "out_of_viewport":
-        raise _ReflexError(f"element center outside viewport after scrollIntoView "
-                           f"(x={data.get('x')}, y={data.get('y')}, viewport={data.get('vw')}x{data.get('vh')}): {sel}{note}")
-    if reason == "obscured":
-        raise _ReflexError(f"element is obscured at center ({data.get('x')}, {data.get('y')}) "
-                           f"by {data.get('hit')!r}: {sel}{note}")
-    raise _ReflexError(f"element not clickable ({reason}): {sel}{note}")
-
-
-def _rs_rect(driver, tab_id, sel):
-    """strict rect precheck: raises on any non-ok reason (no hover fallback)."""
-    data = _rs_rect_payload(driver, tab_id, sel)
-    if not data.get("ok"):
-        _rs_rect_raise(sel, data)
-    return data
-
-
-_RS_HOVER_ANCHOR_JS = ("(()=>{const sel=%s;"
-                       "const els=document.querySelectorAll(sel);"
-                       "if(!els.length)return JSON.stringify({src:'not_found'});"
-                       "const el=els[0];"
-                       "el.scrollIntoView({block:'center',inline:'center',behavior:'instant'});"
-                       "let node=el,src='self',r=el.getBoundingClientRect();"
-                       "if(!(r.width>0&&r.height>0)){"
-                       "node=el.parentElement;src='ancestor';"
-                       "while(node&&!(node.getBoundingClientRect().width>0&&node.getBoundingClientRect().height>0)){"
-                       "node=node.parentElement;}"
-                       "if(!node)return JSON.stringify({src:'none'});"
-                       "r=node.getBoundingClientRect();}"
-                       "return JSON.stringify({x:r.x+r.width/2,y:r.y+r.height/2,w:r.width,h:r.height,src:src});})()") % "%s"
-
-
-def _rs_hover_anchor(driver, tab_id, sel):
-    """Return {x,y,w,h,src} hover anchor point: element center, or nearest
-    non-zero-size ancestor center (src='ancestor') when the element itself
-    is zero-size (e.g. .destroy revealed only on li:hover)."""
-    raw = _rs_eval(driver, tab_id, _RS_HOVER_ANCHOR_JS % json.dumps(sel))
-    try:
-        data = json.loads(raw) if raw else None
-    except Exception:
-        raise _ReflexError(f"bad hover anchor payload: {str(raw)[:200]}")
-    if not isinstance(data, dict):
-        raise _ReflexError(f"bad hover anchor payload: {str(raw)[:200]}")
-    return data
-
-
-def _rs_resolve_point(driver, tab_id, sel):
-    """rect probe with hover fallback for zero_size/obscured.
-
-    Returns (ok_rect_data, hover_evidence_or_None). Raises via _rs_rect_raise
-    on unrecoverable reasons (incl. after a failed hover fallback)."""
-    data = _rs_rect_payload(driver, tab_id, sel)
-    if data.get("ok"):
-        return data, None
-    reason = data.get("reason")
-    if reason not in ("zero_size", "obscured"):
-        _rs_rect_raise(sel, data)
-    anchor = _rs_hover_anchor(driver, tab_id, sel)
-    hover = {"anchor_src": anchor.get("src"),
-             "anchor": ({"x": anchor.get("x"), "y": anchor.get("y")}
-                        if anchor.get("src") not in ("none", "not_found") else None)}
-    if anchor.get("src") in ("none", "not_found"):
-        _rs_rect_raise(sel, data, hover)
-    # 同批前置 focusEmu（rs_diag_mousemoved 实证：窗口失焦时单发 mouseMoved 被
-    # Chrome 延迟 ~5s；同批先 focusEmu → ~0.13s。Emulation 状态随 handleBatch
-    # detach 重置，故必须同批前置而非依赖 _rs_setup/_rs_click_commands 的旧设置）。
-    # 本批返回值未使用 → 无 R[i] 索引影响；_rs_batch 顺序执行/首败即停语义不变。
-    _rs_batch(driver, tab_id, [
-        _rs_cdp("Emulation.setFocusEmulationEnabled", {"enabled": True}),
-        _rs_cdp("Input.dispatchMouseEvent",
-                dict(type="mouseMoved", x=anchor["x"], y=anchor["y"], buttons=0))])
-    time.sleep(0.15)  # :hover style application + rect stability
-    data2 = _rs_rect_payload(driver, tab_id, sel)
-    # live Chrome 实证：:hover rect 可滞后于样式应用（激活 tab 下 ~0.5s 才生效），
-    # 单次查询易误判 after_ok=False → 轮询至多再 4 次（每次 +0.1s）。
-    for _ in range(4):
-        if data2.get("ok"):
-            break
-        time.sleep(0.1)
-        data2 = _rs_rect_payload(driver, tab_id, sel)
-    hover["after_ok"] = bool(data2.get("ok"))
-    if data2.get("ok"):
-        return data2, hover
-    _rs_rect_raise(sel, data2, hover)
-
-
-def _rs_click_commands(x, y):
-    # 隐藏 tab 根因（diag_click_root 实证）：background tab 无焦点时 Chrome 丢弃
-    # mousePressed/mouseReleased（mousemove/:hover 正常送达），必须先
-    # Emulation.setFocusEmulationEnabled(true)。_rs_run_steps 已做同样设置；
-    # 此处冗余设置保证直接调 _rs_action 的路径（离线/诊断脚本）同样生效。
-    # 无 mouseMoved：探针 v3 证明 press+release（带 button/clickCount）
-    # 直接派发 DOM click/mousedown/focus，无需先 move。省一个 CDP 命令。
-    pos = {"x": x, "y": y}
-    return [
-        _rs_cdp("Emulation.setFocusEmulationEnabled", {"enabled": True}),
-        _rs_cdp("Input.dispatchMouseEvent", dict(pos, type="mousePressed", button="left", buttons=1, clickCount=1)),
-        _rs_cdp("Input.dispatchMouseEvent", dict(pos, type="mouseReleased", button="left", buttons=0, clickCount=1)),
-    ]
-
-
-def _rs_press_commands(key):
-    # 固定模板：公共键名 -> CDP dispatchKeyEvent 三连（rawKeyDown/keyDown/keyUp）。
-    # Enter/Space 带 text（触发浏览器默认行为：提交/插入空格）；其余键无 text。
-    # 绝不用页面内合成 KeyboardEvent；页面收到的是可信 CDP 键盘事件。
-    cdp_key, code, vk, text = _REFLEX_KEY_DEFS[key]
-    base = {"key": cdp_key, "code": code,
-            "windowsVirtualKeyCode": vk, "nativeVirtualKeyCode": vk}
-    kd = dict(base, type="keyDown")
-    if text is not None:
-        kd["text"] = text
-    return [
-        _rs_cdp("Input.dispatchKeyEvent", dict(base, type="rawKeyDown")),
-        _rs_cdp("Input.dispatchKeyEvent", kd),
-        _rs_cdp("Input.dispatchKeyEvent", dict(base, type="keyUp")),
-    ]
-
-
-# 固定模板：只读焦点证据（document.activeElement 的 tag/id/cls），供 press 步骤记录。
-_RS_ACTIVE_ELEMENT_JS = ("(()=>{const el=document.activeElement;"
-                         "if(!el)return JSON.stringify({tag:null,id:null,cls:null});"
-                         "return JSON.stringify({tag:String(el.tagName||null),"
-                         "id:String(el.id||null),cls:String(el.className||null)});})()")
-
-
-def _rs_check_cond(driver, tab_id, cond):
-    _rs_validate_cond(cond)
-    return bool(_rs_eval(driver, tab_id, _RS_COND_JS % json.dumps(cond, ensure_ascii=False)))
-
-
-_RS_RUN_ID_RE = r"R\d{6}-[0-9a-f]{6}"
-
-
-def _rs_new_run_id():
-    # 服务端生成的 per-run 证据 id：调用方不可传入；join 路径前必经 _RS_RUN_ID_RE 校验
-    import uuid
-    return "R" + time.strftime("%H%M%S") + "-" + uuid.uuid4().hex[:6]
-
-
-def _rs_evidence_base():
-    # GA 根：优先服务进程 script_dir，缺失时回退 cwd（离线测试场景）
-    return globals().get("script_dir") or os.getcwd()
-
-
-def _rs_evidence_append(base, run_id, rec):
-    # 向 temp/reflex_evidence/<run_id>/evidence.jsonl 追加一条证据记录（run_id 必须已通过正则校验）
-    ev_root = os.path.join(base, "temp", "reflex_evidence", run_id)
-    os.makedirs(ev_root, exist_ok=True)
-    with open(os.path.join(ev_root, "evidence.jsonl"), "a", encoding="utf-8") as f:
-        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-
-
-def _rs_shot(driver, tab_id, ctx):
-    # shot: viewport-only 截图（固定 CDP 模板，绝不发送 captureBeyondViewport/full_page）；
-    # run_id/seq/页面信息全部由 _rs_run_steps 服务端经 ctx 注入，调用方不可传入；
-    # 任何捕获/解码/校验/落盘失败 => 步骤失败（fail-closed），失败时尽力补记 shot_error 证据
-    import base64, uuid
-    t0 = time.time()
-    ctx = ctx or {}
-    run_id = ctx.get("run_id")
-    seq = ctx.get("seq")
-    info = ctx.get("info") or {}
-    base = _rs_evidence_base()
-    rec = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "run_id": run_id, "path_id": "native",
-           "url": info.get("url"), "origin": info.get("origin"), "title": info.get("title"),
-           "seq": seq, "action": "shot"}
-    rid_ok = isinstance(run_id, str) and re.fullmatch(_RS_RUN_ID_RE, run_id) is not None
-    seq_ok = isinstance(seq, int) and not isinstance(seq, bool) and seq >= 0
-    try:
-        if not rid_ok:
-            raise _ReflexError(f"invalid server run_id {run_id!r}")
-        if not seq_ok:
-            raise _ReflexError(f"invalid seq {seq!r}")
-        res = _rs_batch(driver, tab_id, [_rs_cdp("Page.captureScreenshot", {"format": "png"})], timeout=25)[0]
-        if not isinstance(res, dict) or not isinstance(res.get("data"), str):
-            raise _ReflexError("bad captureScreenshot result: %s" % str(res)[:200])
-        try:
-            raw = base64.b64decode(res["data"], validate=True)
-        except Exception as e:
-            raise _ReflexError("base64 decode failed: %s" % e)
-        if len(raw) < 24 or raw[:8] != b"\x89PNG\r\n\x1a\n":
-            raise _ReflexError("response is not a valid PNG (magic/size mismatch, %d bytes)" % len(raw))
-        width = int.from_bytes(raw[16:20], "big")
-        height = int.from_bytes(raw[20:24], "big")
-        out_dir = os.path.join(base, "temp", "reflex_evidence", run_id, "shots")
-        os.makedirs(out_dir, exist_ok=True)
-        fname = "shot_seq%02d_%s.png" % (seq, uuid.uuid4().hex[:8])
-        fpath = os.path.join(out_dir, fname)
-        with open(fpath, "wb") as f:
-            f.write(raw)
-        rel = os.path.relpath(fpath, base).replace("\\", "/")
-        ms = round((time.time() - t0) * 1000)
-        rec.update({"ok": True, "ms": ms, "shot": {"path": rel, "bytes": len(raw)}, "full_page": False})
-        _rs_evidence_append(base, run_id, rec)  # 证据落盘失败 => 步骤失败（不允许假成功）
-        return {"shot": True, "path": rel, "bytes": len(raw), "width": width, "height": height,
-                "format": "png", "full_page": False,
-                "capture": "viewport-only (captureBeyondViewport not sent)", "ms": ms}
-    except Exception as e:
-        msg = str(e) if isinstance(e, _ReflexError) else f"{type(e).__name__}: {e}"
-        err = _ReflexError("shot: " + msg)
-        rec.update({"ok": False, "ms": round((time.time() - t0) * 1000),
-                    "shot_error": str(err)[:300], "full_page": False})
-        if rid_ok and seq_ok:
-            try:
-                _rs_evidence_append(base, run_id, rec)
-            except Exception:
-                pass  # 尽力而为：证据写失败不得掩盖原始 shot 错误
-        raise err
-
-
-def _rs_action(driver, tab_id, name, params, ctx=None):
-    t0 = time.time()
-    if name == "click":
-        sel = params["selector"]
-        rect, hover = _rs_resolve_point(driver, tab_id, sel)
-        _rs_batch(driver, tab_id, _rs_click_commands(rect["x"], rect["y"]))
-        res = {"selector": sel,
-               "rect": {k: rect.get(k) for k in ("x", "y", "w", "h", "vw", "vh", "hit")},
-               "ms": round((time.time() - t0) * 1000)}
-        if hover is not None:
-            res["hover"] = hover
-        return res
-    if name == "type":
-        sel = params["selector"]
-        text = params["text"]
-        rect, hover = _rs_resolve_point(driver, tab_id, sel)
-        if not rect.get("editable"):
-            raise _ReflexError(f"element is not editable (requires input/textarea/contenteditable): {sel}")
-        _rs_batch(driver, tab_id, _rs_click_commands(rect["x"], rect["y"]))
-        time.sleep(0.15)
-        _rs_batch(driver, tab_id, [_rs_cdp("Input.insertText", {"text": text})])
-        res = {"selector": sel, "typed_len": len(text),
-               "rect": {k: rect.get(k) for k in ("x", "y", "w", "h", "vw", "vh", "hit")},
-               "ms": round((time.time() - t0) * 1000)}
-        if hover is not None:
-            res["hover"] = hover
-        return res
-    if name == "press":
-        key = params["key"]
-        # 焦点证据：派发前记录 document.activeElement（固定模板、只读）；
-        # 解析失败降级为 None，不杀步骤。
-        active = None
-        try:
-            raw = _rs_eval(driver, tab_id, _RS_ACTIVE_ELEMENT_JS)
-            parsed = json.loads(raw) if isinstance(raw, str) else raw
-            if isinstance(parsed, dict):
-                active = parsed
-        except Exception:
-            active = None
-        cmds = _rs_press_commands(key)
-        _rs_batch(driver, tab_id, cmds)
-        return {"key": key,
-                "active_element": active,
-                "cdp": [{"method": c["method"], "type": (c["params"] or {}).get("type")} for c in cmds],
-                "ms": round((time.time() - t0) * 1000)}
-    if name == "read":
-        sel = params["selector"]
-        raw = _rs_eval(driver, tab_id,
-                       "(()=>{const sel=%s;const els=document.querySelectorAll(sel);"
-                       "if(!els.length)return JSON.stringify({found:false,reason:'not_found',text:''});"
-                       "if(els.length>1)return JSON.stringify({found:false,reason:'ambiguous',count:els.length,text:''});"
-                       "return JSON.stringify({found:true,text:String(els[0].textContent||'').trim()});})()"
-                       % json.dumps(sel))
-        try:
-            payload = json.loads(raw)
-        except Exception:
-            raise _ReflexError(f"bad read payload for {sel}: {str(raw)[:200]}")
-        if not isinstance(payload, dict) or not payload.get("found"):
-            if isinstance(payload, dict) and payload.get("reason") == "ambiguous":
-                raise _ReflexError(f"selector ambiguous for read ({payload.get('count')} elements): {sel}")
-            raise _ReflexError(f"element not found for read: {sel}")
-        full_text = str(payload.get("text", ""))
-        return {"selector": sel, "found": True, "text": full_text[:2000],
-                "truncated": len(full_text) > 2000, "ms": round((time.time() - t0) * 1000)}
-    if name == "observe":
-        info = _rs_info(driver, tab_id)
-        # events: names recorded by the page-side collector during this batch
-        # (upstream Reflex observe semantics: info["events"] = event_names()).
-        # A failed event read degrades to [] instead of killing the batch
-        # (collector injection itself is fail-closed at batch start).
-        events = []
-        try:
-            raw = _rs_eval(driver, tab_id, _RS_EVENT_NAMES_JS)
-            parsed = json.loads(raw) if isinstance(raw, str) else raw
-            if isinstance(parsed, list):
-                events = [str(x) for x in parsed]
-        except Exception:
-            events = []
-        return {"url": info["url"], "title": info.get("title", ""), "ready": info.get("ready", ""),
-                "text": info.get("text", ""), "events": events,
-                "ms": round((time.time() - t0) * 1000)}
-    if name == "verify":
-        cond = params["condition"]
-        ok = _rs_check_cond(driver, tab_id, cond)
-        return {"condition": cond, "ok": bool(ok), "ms": round((time.time() - t0) * 1000)}
-    if name == "wait":
-        wtype = params["type"]
-        value = params["value"]
-        timeout_ms = _rs_validate_timeout(params.get("timeout_ms", 5000))
-        if wtype == "url_contains":
-            deadline = t0 + timeout_ms / 1000.0
-            ok = False
-            while time.time() < deadline:
-                try:
-                    if value in _rs_info(driver, tab_id)["url"]:
-                        ok = True
-                        break
-                except _ReflexError:
-                    pass
-                time.sleep(0.12)
-            mode = "host polling (page-context loss treated as not-yet)"
-        else:
-            spec = {"type": _REFLEX_WAIT_CTYPE[wtype], "value": value, "timeout_ms": timeout_ms}
-            val = _rs_eval(driver, tab_id, _RS_WAIT_JS % json.dumps(spec, ensure_ascii=False),
-                           timeout=timeout_ms / 1000.0 + 15)
-            ok = bool(isinstance(val, dict) and val.get("ok"))
-            mode = "page-side MutationObserver+interval, single CDP call"
-        if not ok:
-            raise _ReflexError(f"wait timeout after {timeout_ms}ms: {wtype}={value!r}")
-        return {"type": wtype, "value": value, "ok": True,
-                "waited_ms": round((time.time() - t0) * 1000), "mode": mode}
-    if name == "turbo":
-        ops = _rs_validate_turbo_ops(params["ops"])
-        raw = _rs_eval(driver, tab_id, _RS_TURBO_JS % json.dumps(ops, ensure_ascii=False))
-        if isinstance(raw, str):
-            try:
-                res = json.loads(raw)
-            except Exception:
-                raise _ReflexError(f"bad turbo payload: {str(raw)[:200]}")
-        elif isinstance(raw, dict):
-            res = raw
-        else:
-            raise _ReflexError(f"bad turbo result type: {type(raw).__name__}")
-        out = {"input_mode": "page-side synthetic (untrusted el.click()/events; not trusted Input CDP)",
-               "cdp_calls": 1, "n_ops": len(ops), "results": res.get("results", []),
-               "stopped_at_op": res.get("stopped_at_op"), "error": res.get("error"),
-               "ms": round((time.time() - t0) * 1000)}
-        if not res.get("ok"):
-            raise _ReflexError(f"turbo halted at op {out['stopped_at_op']}: {out['error']}")
-        return out
-    if name == "shot":
-        return _rs_shot(driver, tab_id, ctx)
-    raise _ReflexError(f"unsupported action: {name}")
-
-
-def _rs_probe_after(driver, tab_id, settle=0.15):
-    time.sleep(settle)
-    deadline = time.time() + 2.0
-    last_err = None
-    while True:
-        try:
-            return _rs_info(driver, tab_id), None
-        except _ReflexError as e:
-            last_err = e
-        if time.time() >= deadline:
-            return None, last_err
-        time.sleep(0.15)
-
-
-def _rs_run_steps(driver, tab_id, steps, nav_policy="halt"):
-    run_id = _rs_new_run_id()  # 每次调用服务端生成一次，调用方不可传入
-    base = {"status": "success", "mode": "reflex_steps", "tab_id": tab_id, "run_id": run_id}
-    try:
-        info0 = _rs_setup(driver, tab_id)
-    except _ReflexError as e:
-        return dict(base, status="error", stop_reason=getattr(e, "stage", "probe_failed"),
-                    error=str(e), steps=[], shots=[])
-    start_origin = info0["origin"]
-    cur = {"url": info0["url"], "origin": info0["origin"], "timeOrigin": info0.get("timeOrigin")}
-    records = []
-    shots = []
-    status = "success"
-    stopped_at = None
-    stop_reason = None
-    error = None
-    for i, step in enumerate(steps):
-        name = step["action"]
-        params = step.get("params") or {}
-        t0 = time.time()
-        rec = {"index": i, "action": name, "ok": False}
-        out = None
-        step_err = None
-        try:
-            if "pre" in step and not _rs_check_cond(driver, tab_id, step["pre"]):
-                raise _ReflexError(f"pre-condition not met: {step['pre']}")
-            out = _rs_action(driver, tab_id, name, params,
-                             ctx={"run_id": run_id, "seq": i, "info": info0})
-            if name == "verify" and not out.get("ok"):
-                step_err = f"verify failed: condition not met: {params['condition']}"
-            elif "post" in step and not _rs_check_cond(driver, tab_id, step["post"]):
-                step_err = f"post-condition not met: {step['post']}"
-        except _ReflexError as e:
-            step_err = str(e)
-        except Exception as e:
-            step_err = f"{type(e).__name__}: {e}"
-        rec["ms"] = round((time.time() - t0) * 1000)
-        if out is not None:
-            rec["result"] = out
-        if step_err:
-            rec["ok"] = False
-            rec["error"] = step_err
-        else:
-            rec["ok"] = True
-        if name == "shot":
-            ent = {"seq": i, "path": (out or {}).get("path"), "bytes": (out or {}).get("bytes"),
-                   "width": (out or {}).get("width"), "height": (out or {}).get("height"),
-                   "ms": rec.get("ms")}
-            if step_err:
-                ent["error"] = step_err
-            shots.append(ent)
-        settle = 0.25 if name in ("click", "type", "press", "turbo", "wait") else 0.08
-        after, perr = _rs_probe_after(driver, tab_id, settle)
-        nav = None
-        if after is not None:
-            rec["url"] = after["url"]
-            rec["origin"] = after["origin"]
-            if after["origin"] != start_origin:
-                nav = "cross_origin"
-            elif after["url"] != cur["url"] or after.get("timeOrigin") != cur.get("timeOrigin"):
-                nav = "navigation"
-        records.append(rec)
-        if step_err:
-            status = "failed"
-            stopped_at = i
-            stop_reason = "step_failed"
-            error = step_err
-            if nav:
-                rec["navigation"] = nav
-            break
-        if after is None:
-            status = "failed"
-            stopped_at = i
-            stop_reason = "probe_failed"
-            error = f"post-step probe failed: {perr}"
-            break
-        if nav == "cross_origin":
-            status = "error"
-            stopped_at = i
-            stop_reason = "cross_origin_navigation"
-            error = (f"cross-origin navigation detected after step {i}: "
-                     f"{cur['origin']} -> {after['origin']} ({after['url'][:200]}); batch halted")
-            break
-        if nav == "navigation":
-            if nav_policy != "continue":
-                status = "stopped"
-                stopped_at = i
-                stop_reason = "navigation"
-                error = (f"navigation detected after step {i}: {cur['url'][:200]} -> {after['url'][:200]}; "
-                         f"batch halted, continue with a new call on the new page")
-                break
-            # nav_policy == "continue"：同源导航不停批。确认【新文档】就绪后重置基线、
-            # 重新注入焦点仿真与事件收集器，然后在新页面上继续执行剩余步骤；
-            # 旧页面绝不被当作新页面，截止约3秒无法确认 => 停批（不继续）。
-            old_time_origin = cur.get("timeOrigin")
-            new_info = None
-            deadline = time.time() + 3.0
-            while True:
-                try:
-                    cand = _rs_info(driver, tab_id)
-                    if (cand["url"] == after["url"]
-                            and (cand.get("timeOrigin") != old_time_origin
-                                 or after["url"] != cur["url"])):
-                        new_info = cand
-                        break
-                except _ReflexError:
-                    pass
-                if time.time() >= deadline:
-                    break
-                time.sleep(0.1)
-            if new_info is None:
-                status = "stopped"
-                stopped_at = i
-                stop_reason = "navigation"
-                error = (f"navigation detected after step {i}: {cur['url'][:200]} -> {after['url'][:200]}; "
-                         f"new document not confirmed within 3s; batch halted")
-                break
-            try:
-                R_nav = _rs_batch(driver, tab_id, [
-                    _rs_cdp("Emulation.setFocusEmulationEnabled", {"enabled": True}),
-                    _rs_cdp("Runtime.evaluate", {
-                        "expression": _RS_EVENT_COLLECTOR_JS, "returnByValue": True,
-                        "awaitPromise": True})])
-                nav_msg = _rs_page_exception_msg(R_nav[1])
-                if nav_msg:
-                    raise _ReflexError(nav_msg)
-            except _ReflexError as e:
-                status = "failed"
-                stopped_at = i
-                stop_reason = "navigation_setup_failed"
-                error = f"post-navigation setup failed on {after['url'][:200]}: {e}"
-                break
-            cur = {"url": new_info["url"], "origin": new_info["origin"],
-                   "timeOrigin": new_info.get("timeOrigin")}
-            rec["navigation"] = "continued"
-            continue
-    ok_count = sum(1 for r in records if r.get("ok"))
-    result = dict(base)
-    result.update({
-        "status": status,
-        "origin": start_origin,
-        "steps_total": len(steps),
-        "steps_completed": ok_count,
-        "stopped_at": stopped_at,
-        "stop_reason": stop_reason,
-        "steps": records,
-        "shots": shots,
-    })
-    if error:
-        result["error"] = error
-    return result
-
-
-def _reflex_web_execute(driver, switch_tab_id, reflex_steps, nav_policy="halt"):
-    tab = "" if switch_tab_id is None else str(switch_tab_id).strip()
-    if not tab:
-        return {"status": "error", "mode": "reflex_steps",
-                "error": "reflex_steps requires explicit switch_tab_id (online tab id); refusing default_session_id fallback"}
-    if not tab.isdigit():
-        return {"status": "error", "mode": "reflex_steps",
-                "error": f"switch_tab_id must be a numeric tab id: {tab!r}"}
-    if nav_policy is None:
-        nav_policy = "halt"
-    if nav_policy not in ("halt", "continue"):
-        return {"status": "error", "mode": "reflex_steps",
-                "error": f"nav_policy must be 'halt' or 'continue': {nav_policy!r}"}
-    try:
-        steps = _rs_parse_steps(reflex_steps)
-    except _ReflexError as e:
-        return {"status": "error", "mode": "reflex_steps", "error": f"validation failed: {e}"}
-    sessions = driver.get_all_sessions()
-    target = next((s for s in sessions if str(s.get("id")) == tab), None)
-    if target is None:
-        return {"status": "error", "mode": "reflex_steps",
-                "error": f"switch_tab_id {tab} is not an online tab/session; refusing fallback"}
-    if target.get("type") != "ext_ws":
-        return {"status": "error", "mode": "reflex_steps",
-                "error": f"switch_tab_id {tab} is not an ext_ws extension-bridge session; refusing fallback"}
-    return _rs_run_steps(driver, tab, steps, nav_policy=nav_policy)
-
-
-def web_execute_js(script=None, switch_tab_id=None, no_monitor=False, new_tab_url=None, reflex_steps=None, close_tab_id=None, nav_policy=None):
-    """执行 JS 脚本来控制浏览器，并捕获结果和页面变化；new_tab_url 则仅通过扩展桥新建后台标签；
-    reflex_steps 则按 A 边界在显式 switch_tab_id 上执行固定模板白名单步骤（不执行调用方 JS），
-    nav_policy（仅 reflex_steps）控制步骤后检测到导航时的行为：halt(默认)=停批，
-    continue=同源导航确认新文档后在新页面继续执行剩余步骤；
-    close_tab_id 仅关闭本进程经 new_tab_url 创建的后台标签（登记 fail-closed），与其他入口互斥"""
+def web_execute_js(script=None, switch_tab_id=None, no_monitor=False, new_tab_url=None, close_tab_id=None, reflex_steps=None, nav_policy=None):
+    """执行 JS 脚本来控制浏览器，并捕获结果和页面变化。script 内可使用注入的 __ga helper
+    (click/type/press/read/wait/verify/shot/sleep/cdp)；多阶段脚本用独占行 // @ga-after-nav 分段，
+    同源导航后在新文档续跑，跨源导航报错。new_tab_url 仅通过扩展桥新建后台标签；close_tab_id 仅关闭
+    本进程经 new_tab_url 创建的后台标签（登记 fail-closed），与 script/new_tab_url 互斥。
+    旧参数 reflex_steps/nav_policy 已移除，传入会返回明确错误。"""
+    if reflex_steps is not None or nav_policy is not None:
+        return {"status": "error", "mode": "removed_param",
+                "error": "reflex_steps/nav_policy 已移除；请改用 script + __ga helper（click/type/press/read/wait/verify/shot/sleep/cdp），多阶段用独占行 // @ga-after-nav 分段",
+                "removed": ["reflex_steps", "nav_policy"]}
     global driver
     try:
         if driver is None: first_init_driver()
         if close_tab_id is not None and str(close_tab_id).strip():
-            # Patch P: 关闭模式——与 reflex_steps/script/new_tab_url 互斥；只走登记关闭，fail-closed
-            if reflex_steps is not None or new_tab_url or (script is not None and str(script).strip()):
+            # Patch P: 关闭模式——与 script/new_tab_url 互斥；只走登记关闭，fail-closed
+            if new_tab_url or (script is not None and str(script).strip()):
                 return {"status": "error", "mode": "close_tab",
-                        "error": "close_tab_id 与 reflex_steps/script/new_tab_url 互斥，不可同时提供"}
+                        "error": "close_tab_id 与 script/new_tab_url 互斥，不可同时提供"}
             return _close_owned_tab_via_extension_bridge(str(close_tab_id).strip())
-        if reflex_steps is not None:
-            if new_tab_url:
-                return {"status": "error", "mode": "reflex_steps", "error": "reflex_steps 与 new_tab_url 互斥，不能同时使用"}
-            if script is not None and str(script).strip():
-                return {"status": "error", "mode": "reflex_steps", "error": "reflex_steps 与 script 互斥；步骤模式不执行调用方 JS"}
-            return _reflex_web_execute(driver, switch_tab_id, reflex_steps, nav_policy=nav_policy)
         if len(driver.get_all_sessions()) == 0: return {"status": "error", "msg": "没有可用的浏览器标签页，查L3记忆分析原因。"}
         if new_tab_url:
             return _new_tab_via_extension_bridge(new_tab_url)
@@ -1667,43 +746,57 @@ class GenericAgentHandler(BaseHandler):
     def do_web_scan(self, args, response):
         '''获取当前页面内容和标签页列表。也可用于切换标签页。
         注意：HTML经过简化，边栏/浮动元素等可能被过滤。如需查看被过滤的内容请用execute_js。
-        tabs_only=true时仅返回标签页列表，不获取HTML（省token）'''
+        tabs_only=true时仅返回标签页列表，不获取HTML（省token）。
+        mode="semantic" 返回带 [ref=eN] 的语义快照（后续 web_execute_js 可直接 @eN）。'''
         tabs_only = _arg(args, "tabs_only", False, bool)
         switch_tab_id = args.get("switch_tab_id", None)
         text_only = _arg(args, "text_only", False, bool)
+        mode = args.get("mode", None)
+        scope = args.get("scope", None)
+        include_text = args.get("include_text", None)
+        max_nodes = args.get("max_nodes", None)
+        max_chars = args.get("max_chars", None)
         maxlen = self._get_tool_maxlen(35000, args, growth_rate=0.5)
-        result = web_scan(tabs_only=tabs_only, switch_tab_id=switch_tab_id, text_only=text_only, maxlen=maxlen)
+        result = web_scan(tabs_only=tabs_only, switch_tab_id=switch_tab_id, text_only=text_only, maxlen=maxlen,
+                          mode=mode, scope=scope, include_text=include_text, max_nodes=max_nodes, max_chars=max_chars)
         content = result.pop("content", None)
+        snapshot = None
+        if result.get("mode") == "semantic" and result.get("status") == "success":
+            snapshot = result.pop("snapshot", "")
         yield f'[Info] {str(result)}\n'
-        if content: result = json.dumps(result, ensure_ascii=False, default=json_default) + f"\n```html\n{content}\n```"
+        if content:
+            result = json.dumps(result, ensure_ascii=False, default=json_default) + f"\n```html\n{content}\n```"
+        elif snapshot is not None:
+            result = json.dumps(result, ensure_ascii=False, default=json_default) + f"\n```semantic\n{snapshot}\n```"
         next_prompt = "\n"
         return StepOutcome(result, next_prompt=next_prompt)
-    
     def do_web_execute_js(self, args, response):
-        '''web情况下的优先使用工具，基于 Reflex 执行层。浏览交互默认使用 reflex_steps 步骤模式：白名单语义步骤（click/type/read/observe/verify/wait/turbo/shot），必须显式 switch_tab_id 指定在线 ext_ws 标签，无在线标签时明确报错、不回退；script 仅在 reflex_steps 无法表达的复杂操作时作为逃生通道显式使用，不作默认。new_tab_url 用于新建后台标签开页，与 reflex_steps/script 互斥。close_tab_id 用于关闭本进程经 new_tab_url 创建的后台标签（登记 fail-closed，只关自己建的），与其他入口互斥。支持将结果保存到文件供后续读取分析。'''
+        '''在浏览器中执行 JS（浏览/交互优先工具）。script 中自动注入 __ga helper：
+        __ga.click(sel,{trusted}) 受信CDP点击（唯一匹配、可见、命中测试）；__ga.type(sel,text) 受信输入；
+        __ga.press(key) 白名单按键；__ga.read(sel) 读文本；__ga.wait(cond,timeoutMs)；__ga.verify(cond)；
+        __ga.shot() 截图（dataURL 由宿主落盘为路径）；__ga.sleep(ms)；__ga.cdp(calls) 受限CDP。
+        多阶段脚本用独占行 // @ga-after-nav 分段：每段在宿主侧检测导航并等待新文档 ready，同源导航继续、
+        跨源导航报错。switch_tab_id 可选指定目标标签；new_tab_url 新建后台标签（忽略 script）；
+        close_tab_id 仅关闭本进程经 new_tab_url 创建的后台标签（fail-closed，与 script/new_tab_url 互斥）。
+        旧参数 reflex_steps/nav_policy 已移除，传入会返回明确错误。支持将结果保存到文件供后续读取分析。'''
         new_tab_url = (args.get("new_tab_url") or "").strip()
-        reflex_steps = args.get("reflex_steps", None)
+        legacy_reflex = args.get("reflex_steps", None)
+        legacy_nav = args.get("nav_policy", None)
         close_tab_id = args.get("close_tab_id", None)
         close_tab_id = str(close_tab_id).strip() if close_tab_id is not None else ""
-        if close_tab_id:
+        if legacy_reflex is not None or legacy_nav is not None:
+            result = {"status": "error", "mode": "removed_param",
+                      "error": "reflex_steps/nav_policy 已移除；请改用 script + __ga helper（click/type/press/read/wait/verify/shot/sleep/cdp），多阶段用独占行 // @ga-after-nav 分段",
+                      "removed": [k for k in ("reflex_steps", "nav_policy") if args.get(k) is not None]}
+        elif close_tab_id:
             # Patch P: 关闭模式——互斥校验在前；只走登记关闭（fail-closed），不提取 script
             script_arg = args.get("script", "")
             has_script = (script_arg.strip() if isinstance(script_arg, str) else bool(script_arg))
-            if reflex_steps is not None or new_tab_url or has_script:
+            if new_tab_url or has_script:
                 result = {"status": "error", "mode": "close_tab",
-                          "error": "close_tab_id 与 reflex_steps/script/new_tab_url 互斥，不可同时提供"}
+                          "error": "close_tab_id 与 script/new_tab_url 互斥，不可同时提供"}
             else:
                 result = web_execute_js(None, close_tab_id=close_tab_id)
-        elif reflex_steps is not None:
-            # 步骤模式：不执行调用方 JS，不做 code-block/文件路径提取，不允许 new_tab_url；
-            # switch_tab_id 必须由调用方显式给出（不接受 tab_id 别名/default_session_id 回退）
-            if new_tab_url:
-                result = {"status": "error", "mode": "reflex_steps", "error": "reflex_steps 与 new_tab_url 互斥，不能同时使用"}
-            else:
-                script_arg = args.get("script", "")
-                result = web_execute_js(script_arg if isinstance(script_arg, str) and script_arg.strip() else None,
-                                        switch_tab_id=args.get("switch_tab_id"),
-                                        reflex_steps=reflex_steps)
         else:
             script = args.get("script", "") or self._extract_code_block(response, "javascript")
             if new_tab_url:
@@ -1733,6 +826,49 @@ class GenericAgentHandler(BaseHandler):
         result = json.dumps(result, ensure_ascii=False, default=json_default)
         maxlen = self._get_tool_maxlen(8000, args)
         return StepOutcome(smart_format(result, max_str_len=maxlen), next_prompt=next_prompt)
+
+    def do_web_fetch(self, args, response):
+        '''读取已知 URL 的正文并返回精简 Markdown（Firecrawl Local + Defuddle）。
+        静态/已知 URL 优先于 web_scan；需登录态或交互操作时用 web_execute_js。'''
+        url = (args.get("url") or "").strip()
+        mode = (args.get("mode") or "auto").strip()
+        js = (args.get("js") or "auto").strip()
+        timeout = _arg(args, "timeout", 20, int)
+        yield f"[web_fetch] {url} (mode={mode}, js={js})\n"
+        if not url:
+            return StepOutcome("[web_fetch error] url is required", next_prompt="\n")
+        try:
+            from web_fetch import web_fetch as _wf
+            res = _wf(url=url, mode=mode, js=js, timeout=timeout)
+            out = res.format_output()
+        except Exception as e:
+            out = f"[web_fetch error] {type(e).__name__}: {e}"
+        maxlen = self._get_tool_maxlen(35000, args, growth_rate=0.5)
+        next_prompt = self._get_anchor_prompt(skip=args.get('_index', 0) > 0)
+        return StepOutcome(smart_format(out, max_str_len=maxlen), next_prompt=next_prompt)
+
+    def do_web_search(self, args, response):
+        '''搜索网页并返回精简结果列表 [{title, url, snippet}]（不抓取正文，需读正文再调 web_fetch）。'''
+        query = (args.get("query") or "").strip()
+        max_results = args.get("max_results", None)
+        if max_results is not None:
+            try:
+                max_results = int(max_results)
+            except (TypeError, ValueError):
+                return StepOutcome("[web_search error] max_results must be an integer", next_prompt="\n")
+        domain = args.get("domain", None)
+        yield f"[web_search] query={query!r}\n"
+        if not query:
+            return StepOutcome("[web_search error] query is required", next_prompt="\n")
+        try:
+            from web_fetch import web_search as _ws
+            results = _ws(query=query, max_results=max_results, domain=domain)
+            out = json.dumps(results, ensure_ascii=False, indent=2)
+        except Exception as e:
+            out = f"[web_search error] {type(e).__name__}: {e}"
+        maxlen = self._get_tool_maxlen(16000, args)
+        next_prompt = self._get_anchor_prompt(skip=args.get('_index', 0) > 0)
+        return StepOutcome(smart_format(out, max_str_len=maxlen), next_prompt=next_prompt)
     
     def do_file_patch(self, args, response):
         path = self._get_abs_path(args.get("path", ""))
@@ -1961,6 +1097,20 @@ class GenericAgentHandler(BaseHandler):
             return StepOutcome({'status': 'error', 'complete': False,
                                 'recovery': 'Select an explicit procedure path; no automatic selection.'}, next_prompt='')
         return (yield from self.do_file_read({'path': args['path'], 'version_mode': 'full'}, response))
+
+    def do_context_search(self, args, response):
+        """[LOCAL PATCH S context-pipeline] 检索已存入上下文库(FTS5)的大体积工具结果。"""
+        import context_pipeline
+        queries = args.get('queries') or args.get('query') or []
+        if isinstance(queries, str): queries = [queries]
+        source = args.get('source'); limit = args.get('limit')
+        session = context_pipeline.session_of(getattr(self, 'parent', None))
+        try:
+            out = context_pipeline.search(queries, source=source, limit=limit, session=session)
+        except Exception as e:
+            out = f'[context_search] 检索失败: {type(e).__name__}: {e}'
+        yield f"[context_search] queries={queries} source={source or '(本会话)'}\n"
+        return StepOutcome(out, next_prompt='\n')
 
     def _get_anchor_prompt(self, skip=False):
         if skip or getattr(self, '_task_context_enabled', False): return "\n"

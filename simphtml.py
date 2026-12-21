@@ -875,8 +875,93 @@ def _wej_build_mega2():
 
 # === Round-4: visible-tab adaptive settle + baseline visibility ===
 # Module-level tunables for the in-page settle (consumed by _wej_build_settle_collect).
-_WEJ_SETTLE_CAP_MS = 1000     # hard deadline; never exceed the legacy sleep(1) window
+_WEJ_SETTLE_CAP_MS = 2000     # hard deadline; allows 500-1200ms fetch/XHR + quiet window
 _WEJ_SETTLE_QUIET_MS = 300    # settle once the DOM has been quiet this long
+
+# Idempotent in-page fetch/XHR tracker for in-flight gating + AX 4xx/5xx summary.
+# Never tracks EventSource (SSE) to avoid burning capMs on persistent streams.
+# Never throws; on any error falls back silently to native fetch/XHR and DOM-only settle.
+_WEJ_NET_INSTALL_JS = r"""(function () {
+  try {
+    if (window.__gaNet && window.__gaNet.__installed) {
+      window.__gaNet.resetErrs();
+      return;
+    }
+    var pending = new Set();
+    var errs = [];
+    var MAX_ERRS = 5;
+    function _path(u) {
+      try {
+        var s = (u && typeof u === 'object' && 'url' in u) ? String(u.url || '') : String(u || '');
+        var p = new URL(s, location.href).pathname;
+        return p.slice(0, 120);
+      } catch (e) {
+        return String(u || '').split('?')[0].split('#')[0].slice(0, 120);
+      }
+    }
+    function _recErr(method, url, status) {
+      if (errs.length >= MAX_ERRS) errs.shift();
+      errs.push({ method: String(method || 'GET').toUpperCase(), path: _path(url), status: status });
+    }
+    function _start() { var tok = {}; pending.add(tok); return tok; }
+    function _end(tok) { if (tok) pending.delete(tok); }
+    var net = {
+      __installed: true,
+      pendingCount: function () { return pending.size; },
+      resetErrs: function () { errs = []; },
+      drainErrs: function () { var out = errs.slice(); errs = []; return out; }
+    };
+    if (typeof window.fetch === 'function') {
+      var origFetch = window.fetch;
+      window.fetch = function (input, init) {
+        var tok = _start();
+        var method = (init && init.method) || (input && typeof input === 'object' && input.method) || 'GET';
+        var url = (input && typeof input === 'object' && 'url' in input) ? input.url : input;
+        return origFetch.apply(this, arguments).then(
+          function (res) {
+            try { if (res && res.status >= 400) _recErr(method, url, res.status); } catch (e) {}
+            _end(tok);
+            return res;
+          },
+          function (err) {
+            try { _recErr(method, url, 'ERR'); } catch (e) {}
+            _end(tok);
+            throw err;
+          }
+        );
+      };
+    }
+    var OrigXHR = window.XMLHttpRequest;
+    if (OrigXHR && OrigXHR.prototype && OrigXHR.prototype.open && OrigXHR.prototype.send) {
+      var origOpen = OrigXHR.prototype.open;
+      var origSend = OrigXHR.prototype.send;
+      OrigXHR.prototype.open = function (method, url) {
+        try { this.__gaMeta = { method: method, path: _path(url) }; this.__gaReq = null; this.__gaNetFailed = false; } catch (e) {}
+        return origOpen.apply(this, arguments);
+      };
+      OrigXHR.prototype.send = function () {
+        var self = this, tok = null;
+        try {
+          tok = _start();
+          self.__gaReq = tok;
+          self.__gaNetFailed = false;
+          self.addEventListener('error', function () { self.__gaNetFailed = true; });
+          self.addEventListener('timeout', function () { self.__gaNetFailed = true; });
+          self.addEventListener('loadend', function () {
+            try {
+              if (self.__gaReq) { _end(self.__gaReq); self.__gaReq = null; }
+              var meta = self.__gaMeta || { method: 'GET', path: '' };
+              if (self.status >= 400) _recErr(meta.method, meta.path, self.status);
+              else if (self.__gaNetFailed) _recErr(meta.method, meta.path, 'ERR');
+            } catch (e) {}
+          });
+        } catch (e) { _end(tok); }
+        return origSend.apply(this, arguments);
+      };
+    }
+    window.__gaNet = net;
+  } catch (e) {}
+})();"""
 
 
 def _wej_baseline(driver):
@@ -888,7 +973,7 @@ def _wej_baseline(driver):
     # Returns (last_html, visibility). visibility is True/False from document.hidden, or
     # None if the page did not report a boolean. Raises on RPC/shape failure; the caller
     # falls back to the legacy get_html baseline (which leaves visibility None).
-    js = (temp_monitor_js + "\n" + js_optHTML + "\n"
+    js = (_WEJ_NET_INSTALL_JS + "\n" + temp_monitor_js + "\n" + js_optHTML + "\n"
           + "return {__h1: optHTML(false), __vis: document.hidden};")
     resp = _exec_js_maybe_skip_grace(driver, js)
     d = resp.get('data') if isinstance(resp, dict) else None
@@ -901,7 +986,7 @@ def _wej_baseline(driver):
 
 def _wej_settle_js():
     # In-page DOM settle as a Promise: MutationObserver + interval + deadline, mirroring the
-    # _RS_WAIT_JS pattern in ga.py (observer + periodic check + hard timeout). Resolves
+    # observer + periodic check + hard timeout pattern. Resolves
     # {settled, waited_ms, mutations} once the DOM has been quiet for quietMs (no mutations
     # since the last one), or at the capMs deadline -- whichever comes first. Never rejects;
     # always resolves so the collect that follows in the same RPC always runs.
@@ -915,13 +1000,20 @@ def _wej_settle_js():
         "      try { if (mo) mo.disconnect(); } catch (e) {}\n"
         "      try { if (iv) clearInterval(iv); } catch (e) {}\n"
         "      try { if (to) clearTimeout(to); } catch (e) {}\n"
-        "      resolve({ settled: settled, waited_ms: Date.now() - t0, mutations: mutations });\n"
+        "      let _inF = 0;\n"
+        "      try { _inF = (window.__gaNet && window.__gaNet.pendingCount) ? window.__gaNet.pendingCount() : 0; } catch (e) {}\n"
+        "      resolve({ settled: settled, waited_ms: Date.now() - t0, mutations: mutations, in_flight_end: _inF });\n"
         "    };\n"
         "    try {\n"
         "      mo = new MutationObserver(() => { mutations++; last = Date.now(); });\n"
         "      mo.observe(document.documentElement, { childList: true, subtree: true, characterData: true, attributes: true });\n"
         "    } catch (e) {}\n"
-        "    iv = setInterval(() => { if (Date.now() - last >= quietMs) finish(true); }, 50);\n"
+        "    iv = setInterval(() => {\n"
+        "      let _inF = 0;\n"
+        "      try { _inF = (window.__gaNet && window.__gaNet.pendingCount) ? window.__gaNet.pendingCount() : 0; } catch (e) {}\n"
+        "      if (_inF > 0) { last = Date.now(); return; }\n"
+        "      if (Date.now() - last >= quietMs) finish(true);\n"
+        "    }, 50);\n"
         "    to = setTimeout(() => finish(false), capMs);\n"
         "  });\n"
         "}"
@@ -957,7 +1049,8 @@ def _wej_build_settle_collect(cap_ms=None, quiet_ms=None):
         + "const __settle = await _wejSettle(%d, %d);\n" % (int(cap_ms), int(quiet_ms))
         + "let __wejTr = stopStrMonitor();\n"
         + "let __wejH1 = optHTML(false);\n"
-        + "return {__wejTr: __wejTr, __wejH1: __wejH1, __settle: __settle};"
+        + "let __netErrs = []; try { if (window.__gaNet && window.__gaNet.drainErrs) __netErrs = window.__gaNet.drainErrs(); } catch (e) {}\n"
+        + "return {__wejTr: __wejTr, __wejH1: __wejH1, __settle: __settle, __netErrs: __netErrs};"
     )
 
 
@@ -986,13 +1079,1222 @@ def _wej_visible_settle(driver, last_html, rr, newTabs, cap_ms=None, quiet_ms=No
         if change_count == 0 and not _tr and len(newTabs) == 0:
             diff_summary += " (页面无变化)"
             rr['suggestion'] = "页面无明显变化"
+        _settle = d.get('__settle')
+        if isinstance(_settle, dict):
+            rr['settle'] = _settle
+            _in_flight_end = _settle.get('in_flight_end') or 0
+            if _settle.get('settled') is False and _in_flight_end > 0:
+                diff_summary += f"\n[提示: 仍有 {int(_in_flight_end)} 个异步请求未完成，页面可能仍在加载]"
+        _raw_errs = d.get('__netErrs')
+        if isinstance(_raw_errs, list) and _raw_errs:
+            _net_errs = []
+            for _e in _raw_errs[-5:]:
+                if isinstance(_e, dict):
+                    _net_errs.append(f"{_e.get('method', 'GET')} {_e.get('path', '')} -> {_e.get('status', 'ERR')}")
+            if _net_errs:
+                rr['net_errors'] = _net_errs
+                diff_summary += "\n[net_err] " + "; ".join(_net_errs)
         rr['transients'] = _tr
         rr['diff'] = diff_summary
-        if isinstance(d.get('__settle'), dict):
-            rr['settle'] = d['__settle']
         return rr
     except Exception:
         return None
+
+
+
+# ===== __ga helper & multi-phase support (injected before every script phase) =====
+import base64, json
+_GA_PHASES_MARKER = "// @ga-after-nav"
+_GA_PROBE_JS = ("return {url: String(location.href), origin: String(location.origin || ''), readyState: String(document.readyState), title: String(document.title || '')};")
+_GA_HELPERS_JS = r"""/* __ga helper — injected by execute_js_rich before user JS. */
+var __ga = (function () {
+  var CDP_WHITELIST = {
+    "Emulation.setFocusEmulationEnabled": 1,
+    "Input.dispatchMouseEvent": 1,
+    "Input.insertText": 1,
+    "Input.dispatchKeyEvent": 1,
+    "Page.captureScreenshot": 1
+  };
+  var KEY_DEFS = {
+    Enter: ["Enter", "Enter", 13, "\r"],
+    Tab: ["Tab", "Tab", 9, null],
+    Escape: ["Escape", "Escape", 27, null],
+    Backspace: ["Backspace", "Backspace", 8, null],
+    Delete: ["Delete", "Delete", 46, null],
+    ArrowUp: ["ArrowUp", "ArrowUp", 38, null],
+    ArrowDown: ["ArrowDown", "ArrowDown", 40, null],
+    ArrowLeft: ["ArrowLeft", "ArrowLeft", 37, null],
+    ArrowRight: ["ArrowRight", "ArrowRight", 39, null],
+    Space: [" ", "Space", 32, " "]
+  };
+
+  /* ===== action auto-wait defaults ===== */
+  var ACTION_WAIT_DEFAULT_MS = 1000;
+  var ACTION_WAIT_MAX_MS = 30000;
+  var ACTION_POLL_DEFAULT_MS = 100;
+
+  /* ===== errors (kind: transient | permanent) ===== */
+  function gaError(message, kind, code) {
+    var e = new Error(message);
+    e.kind = kind || "transient";
+    if (code) e.code = code;
+    return e;
+  }
+
+  /* ===== composed tree (Shadow DOM / slot) ===== */
+  function _isElement(node) {
+    return !!(node && node.nodeType === 1);
+  }
+  function _tagOf(el) {
+    return el && el.tagName ? String(el.tagName).toUpperCase() : "";
+  }
+  function _isSlot(el) {
+    return _tagOf(el) === "SLOT";
+  }
+  function composedParent(node) {
+    if (!node) return null;
+    if (node.assignedSlot) return node.assignedSlot;
+    var p = node.parentNode;
+    if (!p) return null;
+    if (p.nodeType === 11) return p.host || null;
+    return p.nodeType === 1 ? p : null;
+  }
+  function composedChildNodes(node) {
+    if (!node) return [];
+    if (_isSlot(node) && typeof node.assignedNodes === "function") {
+      var assigned = node.assignedNodes({ flatten: true });
+      if (assigned && assigned.length) return Array.prototype.slice.call(assigned);
+      return Array.prototype.slice.call(node.childNodes || []);
+    }
+    if (node.shadowRoot) return Array.prototype.slice.call(node.shadowRoot.childNodes || []);
+    return Array.prototype.slice.call(node.childNodes || []);
+  }
+  function composedChildren(node) {
+    var out = [];
+    var nodes = composedChildNodes(node);
+    for (var i = 0; i < nodes.length; i++) if (_isElement(nodes[i])) out.push(nodes[i]);
+    return out;
+  }
+  function isComposedDescendant(ancestor, node) {
+    if (!ancestor || !node) return false;
+    var cur = node;
+    var guard = 0;
+    while (cur && guard++ < 1000) {
+      if (cur === ancestor) return true;
+      cur = composedParent(cur);
+    }
+    return false;
+  }
+  function _composedContains(ancestor, node) {
+    return ancestor === node || isComposedDescendant(ancestor, node);
+  }
+  function queryAllComposed(selector) {
+    var out = [];
+    var seen = [];
+    var roots = [document];
+    var guard = 0;
+    while (roots.length && guard++ < 200) {
+      var root = roots.shift();
+      var list;
+      try {
+        list = root.querySelectorAll(selector);
+      } catch (e) {
+        throw gaError("invalid selector: " + (e && e.message), "permanent");
+      }
+      for (var i = 0; i < list.length; i++) {
+        var el = list[i];
+        if (seen.indexOf(el) < 0) { seen.push(el); out.push(el); }
+      }
+      var hosts;
+      try { hosts = root.querySelectorAll("*"); } catch (_) { hosts = []; }
+      for (var j = 0; j < hosts.length; j++) {
+        if (hosts[j] && hosts[j].shadowRoot && roots.indexOf(hosts[j].shadowRoot) < 0) {
+          roots.push(hosts[j].shadowRoot);
+        }
+      }
+    }
+    return out;
+  }
+
+  /* ===== short ref registry (versioned, persisted on window.__gaSession) ===== */
+  function _gaBindSession() {
+    var w = (typeof window !== "undefined") ? window : null;
+    if (!w) return { schema: 1, version: 0, refs: Object.create(null) };
+    var s = w.__gaSession;
+    if (s && s.schema === 1 && typeof s.version === "number" && s.refs && typeof s.refs === "object") {
+      return s;
+    }
+    s = { schema: 1, version: 0, refs: Object.create(null) };
+    try {
+      Object.defineProperty(w, "__gaSession", {
+        value: s, writable: true, configurable: true, enumerable: false
+      });
+    } catch (_) {
+      try { w.__gaSession = s; } catch (__) {}
+    }
+    return s;
+  }
+  var _refs = _gaBindSession();
+  function parseRef(sel) {
+    if (typeof sel !== "string") return null;
+    var s = sel.trim();
+    var m = /^(?:@|ref=)?(e\d+)$/i.exec(s);
+    if (m) return m[1].toLowerCase();
+    m = /^\[\s*ref\s*=\s*["']?(e\d+)["']?\s*\]$/i.exec(s);
+    if (m) return m[1].toLowerCase();
+    return null;
+  }
+  function _resolveRef(refId) {
+    var map = _refs.refs;
+    var has = map && Object.prototype.hasOwnProperty.call(map, refId);
+    if (!has) {
+      var msg = _refs.version === 0
+        ? ("stale ref: " + refId + " (snapshot v0: no snapshot in this document yet; call __ga.snapshot())")
+        : ("stale ref: " + refId + " (snapshot v" + _refs.version + " no longer valid; re-run __ga.snapshot())");
+      throw gaError(msg, "transient", "ref_unknown");
+    }
+    var el = map[refId];
+    if (!el || !el.isConnected) {
+      throw gaError("stale ref: " + refId + " (snapshot v" + _refs.version +
+                    " no longer valid; re-run __ga.snapshot())", "transient", "ref_detached");
+    }
+    return el;
+  }
+
+  /* ===== disabled: native inheritance + aria-disabled inheritance ===== */
+  var NATIVE_DISABLE_TAGS = { BUTTON: 1, INPUT: 1, SELECT: 1, TEXTAREA: 1, OPTION: 1, OPTGROUP: 1, FIELDSET: 1 };
+  var ARIA_DISABLED_ROLES = {
+    application: 1, button: 1, checkbox: 1, columnheader: 1, combobox: 1, grid: 1, gridcell: 1,
+    group: 1, link: 1, listbox: 1, menu: 1, menubar: 1, menuitem: 1, menuitemcheckbox: 1,
+    menuitemradio: 1, option: 1, radio: 1, radiogroup: 1, row: 1, rowheader: 1, scrollbar: 1,
+    searchbox: 1, separator: 1, slider: 1, spinbutton: 1, switch: 1, tab: 1, tablist: 1,
+    textbox: 1, toolbar: 1, tree: 1, treegrid: 1, treeitem: 1
+  };
+  function _inFirstLegend(fieldset, el) {
+    var kids = fieldset.children || [];
+    var legend = null;
+    for (var i = 0; i < kids.length; i++) {
+      if (_tagOf(kids[i]) === "LEGEND") { legend = kids[i]; break; }
+    }
+    if (!legend) return false;
+    var cur = el;
+    var guard = 0;
+    while (cur && guard++ < 1000) {
+      if (cur === legend) return true;
+      if (cur === fieldset) return false;
+      cur = composedParent(cur);
+    }
+    return false;
+  }
+  function _hasNativeDisabled(el) {
+    if (!_isElement(el)) return false;
+    if (el.getAttribute && el.getAttribute("disabled") !== null) return true;
+    var node = el;
+    var guard = 0;
+    while (node && guard++ < 1000) {
+      if (_isElement(node)) {
+        var tag = _tagOf(node);
+        if (NATIVE_DISABLE_TAGS[tag]) {
+          if (node.disabled === true) return true;
+          try { if (node.matches && node.matches(":disabled")) return true; } catch (_) {}
+        }
+        if (tag === "FIELDSET" && node.getAttribute && node.getAttribute("disabled") !== null) {
+          if (!_inFirstLegend(node, el)) return true;
+        }
+      }
+      node = composedParent(node);
+    }
+    return false;
+  }
+  function _implicitRole(el) {
+    if (!_isElement(el)) return "";
+    var explicit = el.getAttribute ? el.getAttribute("role") : null;
+    if (explicit && String(explicit).trim()) return String(explicit).trim().split(/\s+/)[0].toLowerCase();
+    var tag = _tagOf(el);
+    if (tag === "BUTTON" || tag === "SUMMARY") return "button";
+    if (tag === "A") return (el.hasAttribute && el.hasAttribute("href")) ? "link" : "";
+    if (tag === "INPUT") {
+      var t = String(el.type || "text").toLowerCase();
+      if (t === "hidden") return "";
+      if (t === "checkbox") return "checkbox";
+      if (t === "radio") return "radio";
+      if (t === "button" || t === "submit" || t === "reset" || t === "image") return "button";
+      if (t === "range") return "slider";
+      if (t === "number") return "spinbutton";
+      if (t === "search") return "searchbox";
+      return "textbox";
+    }
+    if (tag === "TEXTAREA") return "textbox";
+    if (tag === "SELECT") return (el.multiple || Number(el.size) > 1) ? "listbox" : "combobox";
+    if (tag === "OPTION") return "option";
+    if (/^H[1-6]$/.test(tag)) return "heading";
+    if (tag === "IMG") return "img";
+    if (tag === "NAV") return "navigation";
+    if (tag === "MAIN") return "main";
+    if (tag === "HEADER") return "banner";
+    if (tag === "FOOTER") return "contentinfo";
+    if (tag === "UL" || tag === "OL") return "list";
+    if (tag === "LI") return "listitem";
+    if (tag === "TABLE") return "table";
+    if (tag === "TR") return "row";
+    if (tag === "TD") return "cell";
+    if (tag === "TH") return "columnheader";
+    if (tag === "FORM") return "form";
+    if (el.isContentEditable) return "textbox";
+    return "";
+  }
+  function _hasAriaDisabledOwner(el) {
+    var node = el;
+    var guard = 0;
+    while (node && guard++ < 1000) {
+      if (_isElement(node)) {
+        var role = _implicitRole(node);
+        if (role && ARIA_DISABLED_ROLES[role]) return node;
+      }
+      node = composedParent(node);
+    }
+    return null;
+  }
+  function _isAriaDisabled(el) {
+    var owner = _hasAriaDisabledOwner(el);
+    if (!owner) return false;
+    var node = owner;
+    var guard = 0;
+    while (node && guard++ < 1000) {
+      if (_isElement(node) && node.getAttribute) {
+        var v = node.getAttribute("aria-disabled");
+        if (v !== null) {
+          var lv = String(v).trim().toLowerCase();
+          if (lv === "true") return true;
+          if (lv === "false") return false;
+        }
+      }
+      node = composedParent(node);
+    }
+    return false;
+  }
+  function _isInteractive(el) {
+    if (!_isElement(el)) return false;
+    var tag = _tagOf(el);
+    if (tag === "BUTTON" || tag === "A" || tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA" ||
+        tag === "OPTION" || tag === "SUMMARY" || tag === "LABEL") return true;
+    if (el.isContentEditable) return true;
+    var role = _implicitRole(el);
+    if (role && ARIA_DISABLED_ROLES[role]) return true;
+    if (el.getAttribute) {
+      if (el.getAttribute("onclick") !== null) return true;
+      var ti = el.getAttribute("tabindex");
+      if (ti !== null && Number(ti) >= 0) return true;
+    }
+    return false;
+  }
+  function _labelControl(label) {
+    if (!_isElement(label) || _tagOf(label) !== "LABEL") return null;
+    if (label.control) return label.control;
+    var forId = label.getAttribute ? label.getAttribute("for") : null;
+    if (forId && document.getElementById) {
+      var c = document.getElementById(forId);
+      if (c) return c;
+    }
+    var stack = composedChildren(label);
+    while (stack.length) {
+      var n = stack.shift();
+      var t = _tagOf(n);
+      if (t === "INPUT" || t === "SELECT" || t === "TEXTAREA" || t === "BUTTON") return n;
+      stack = composedChildren(n).concat(stack);
+    }
+    return null;
+  }
+  function _labelAllowsTarget(label, target) {
+    var ctrl = _labelControl(label);
+    if (!ctrl) return false;
+    return ctrl === target || _composedContains(ctrl, target) || _composedContains(label, target);
+  }
+
+  /* ===== hit testing (shadow-piercing) ===== */
+  function describeHitTarget(el) {
+    if (!el) return "nothing";
+    if (el.nodeType === 3) return "#text";
+    var s = String(el.tagName || "unknown").toLowerCase();
+    if (el.id) s += "#" + el.id;
+    var cls = "";
+    try {
+      cls = (typeof el.className === "string") ? el.className : (el.getAttribute ? (el.getAttribute("class") || "") : "");
+    } catch (_) {}
+    cls = String(cls || "").trim();
+    if (cls) s += "." + cls.split(/\s+/).slice(0, 3).join(".");
+    if (el.getAttribute) {
+      var role = el.getAttribute("role");
+      if (role) s += '[role="' + role + '"]';
+    }
+    var txt = "";
+    try { txt = _collapseWs(el.innerText || el.textContent || ""); } catch (_) {}
+    if (txt) s += ' "' + txt.slice(0, 40) + '"';
+    return s;
+  }
+  function _resolveSlotHit(slot, x, y) {
+    var assigned = [];
+    try {
+      assigned = slot.assignedElements ? Array.prototype.slice.call(slot.assignedElements({ flatten: true }) || []) : [];
+    } catch (_) { assigned = []; }
+    for (var i = 0; i < assigned.length; i++) {
+      var r = assigned[i].getBoundingClientRect ? assigned[i].getBoundingClientRect() : null;
+      if (r && x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) return assigned[i];
+    }
+    return assigned.length ? assigned[0] : null;
+  }
+  function hitElementAtPoint(x, y) {
+    var roots = [document];
+    var guard = 0;
+    var top = null;
+    while (roots.length && guard++ < 64) {
+      var root = roots.shift();
+      var list = [];
+      try {
+        if (typeof root.elementsFromPoint === "function") {
+          list = Array.prototype.slice.call(root.elementsFromPoint(x, y) || []);
+        } else if (typeof root.elementFromPoint === "function") {
+          var one = root.elementFromPoint(x, y);
+          if (one) list = [one];
+        }
+      } catch (_) { list = []; }
+      if (!list.length) break;
+      top = list[0];
+      if (top && top.shadowRoot) { roots = [top.shadowRoot]; continue; }
+      break;
+    }
+    if (top && _isSlot(top)) top = _resolveSlotHit(top, x, y) || top;
+    return top;
+  }
+  function _isHitAllowed(target, hit) {
+    if (!hit) return false;
+    if (hit === target) return true;
+    if (isComposedDescendant(target, hit)) return true;
+    if (isComposedDescendant(hit, target) && _isInteractive(hit)) return true;
+    var node = hit;
+    var guard = 0;
+    while (node && guard++ < 100) {
+      if (_tagOf(node) === "LABEL") {
+        if (_labelAllowsTarget(node, target)) return true;
+        break;
+      }
+      node = composedParent(node);
+    }
+    return false;
+  }
+  function _clipToViewport(r) {
+    var vw = Number(window.innerWidth) || 0;
+    var vh = Number(window.innerHeight) || 0;
+    var rRight = (r.right != null) ? r.right : r.left + r.width;
+    var rBottom = (r.bottom != null) ? r.bottom : r.top + r.height;
+    var l = Math.max(0, r.left);
+    var t = Math.max(0, r.top);
+    var rr = Math.min(vw, rRight);
+    var bb = Math.min(vh, rBottom);
+    var w = Math.max(0, rr - l);
+    var h = Math.max(0, bb - t);
+    return { left: l, top: t, width: w, height: h, area: w * h };
+  }
+
+  /* ===== semantic snapshot + stable short refs ===== */
+  var INTERACTIVE_ROLES = {
+    button: 1, link: 1, textbox: 1, searchbox: 1, checkbox: 1, radio: 1, combobox: 1,
+    listbox: 1, option: 1, slider: 1, spinbutton: 1, switch: 1, tab: 1, menuitem: 1,
+    menuitemcheckbox: 1, menuitemradio: 1, treeitem: 1
+  };
+  var SEMANTIC_ROLES = {
+    heading: 1, img: 1, navigation: 1, main: 1, banner: 1, contentinfo: 1, list: 1,
+    listitem: 1, table: 1, row: 1, cell: 1, columnheader: 1, rowheader: 1, form: 1,
+    dialog: 1, alert: 1, status: 1, region: 1, article: 1, complementary: 1, search: 1,
+    tablist: 1, tabpanel: 1, menu: 1, menubar: 1, toolbar: 1, tree: 1, treegrid: 1, grid: 1
+  };
+  var _SKIP_TAGS = { SCRIPT: 1, STYLE: 1, NOSCRIPT: 1, TEMPLATE: 1, HEAD: 1, META: 1, LINK: 1, TITLE: 1, BASE: 1, IFRAME: 1, SVG: 1, CANVAS: 1 };
+  var SNAPSHOT_DEFAULT_MAX_NODES = 400;
+  var SNAPSHOT_DEFAULT_MAX_CHARS = 20000;
+
+  function _collapseWs(s) {
+    return String(s == null ? "" : s).replace(/\s+/g, " ").trim();
+  }
+  function _truncate(s, n) {
+    s = String(s == null ? "" : s);
+    return s.length > n ? s.slice(0, n - 1) + "…" : s;
+  }
+  function _quote(s) {
+    return '"' + String(s).replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"';
+  }
+  function _isHidden(el) {
+    if (!_isElement(el)) return false;
+    if (el.hidden) return true;
+    var cs = window.getComputedStyle ? getComputedStyle(el) : null;
+    if (cs && (cs.display === "none" || cs.visibility === "hidden" || cs.visibility === "collapse")) return true;
+    return false;
+  }
+  function _accessibleName(el, role) {
+    if (!el || !el.getAttribute) return "";
+    var al = el.getAttribute("aria-label");
+    if (al && _collapseWs(al)) return _collapseWs(al);
+    var lb = el.getAttribute("aria-labelledby");
+    if (lb) {
+      var parts = [];
+      var ids = String(lb).split(/\s+/);
+      for (var i = 0; i < ids.length; i++) {
+        var n = document.getElementById ? document.getElementById(ids[i]) : null;
+        if (n) parts.push(_collapseWs(n.innerText || n.textContent || ""));
+      }
+      var joined = _collapseWs(parts.join(" "));
+      if (joined) return joined;
+    }
+    var tag = _tagOf(el);
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
+      if (el.labels && el.labels.length) {
+        var lt = _collapseWs(el.labels[0].innerText || el.labels[0].textContent || "");
+        if (lt) return lt;
+      }
+      var ph = el.getAttribute("placeholder");
+      if (ph && _collapseWs(ph)) return _collapseWs(ph);
+      if (tag === "INPUT") {
+        var t = String(el.type || "").toLowerCase();
+        if (t === "button" || t === "submit" || t === "reset") return _collapseWs(el.value || "");
+      }
+      var ti = el.getAttribute("title");
+      if (ti && _collapseWs(ti)) return _collapseWs(ti);
+      return "";
+    }
+    if (tag === "IMG") return _collapseWs(el.getAttribute("alt") || "");
+    return _collapseWs(el.innerText || el.textContent || "");
+  }
+  function _snapRole(el) {
+    var role = _implicitRole(el);
+    if (!role && el.isContentEditable) role = "textbox";
+    return role;
+  }
+  function _isRefWorthy(el, role) {
+    if (role && INTERACTIVE_ROLES[role]) return true;
+    if (el.isContentEditable) return true;
+    if (el.getAttribute) {
+      if (el.getAttribute("onclick") !== null) return true;
+      var ti = el.getAttribute("tabindex");
+      if (ti !== null && Number(ti) >= 0) return true;
+    }
+    return false;
+  }
+  function _selectedOptionText(sel) {
+    var opts = sel.options || [];
+    for (var i = 0; i < opts.length; i++) {
+      if (opts[i].selected) return _collapseWs(opts[i].textContent || opts[i].label || "");
+    }
+    return "";
+  }
+  function _snapAttrs(el, role, tag) {
+    var attrs = [];
+    if (isDisabled(el)) attrs.push("disabled");
+    if (role === "checkbox" || role === "radio" || role === "switch" || role === "menuitemcheckbox" || role === "menuitemradio") {
+      if (el.checked || (el.getAttribute && el.getAttribute("aria-checked") === "true")) attrs.push("checked");
+    }
+    if (el.getAttribute) {
+      var ae = el.getAttribute("aria-expanded");
+      if (ae === "true") attrs.push("expanded");
+      else if (ae === "false") attrs.push("collapsed");
+      if (el.getAttribute("readonly") !== null || el.readOnly) attrs.push("readonly");
+      if (el.required || el.getAttribute("aria-required") === "true") attrs.push("required");
+    }
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
+      var tv = el.value;
+      if (tv != null && String(tv) !== "" && String(el.type || "").toLowerCase() !== "password") {
+        attrs.push("value=" + _quote(_truncate(_collapseWs(tv), 60)));
+      }
+    }
+    if (tag === "SELECT") {
+      var opt = _selectedOptionText(el);
+      if (opt) attrs.push("selected=" + _quote(_truncate(opt, 60)));
+    }
+    if (tag === "A" && el.getAttribute && el.getAttribute("href")) {
+      attrs.push("href=" + _quote(_truncate(String(el.getAttribute("href")), 80)));
+    }
+    return attrs;
+  }
+  function _headingLevelAttrs(el, tag) {
+    var m = /^H([1-6])$/.exec(tag);
+    if (m) return ["level=" + m[1]];
+    if (el.getAttribute && el.getAttribute("aria-level")) return ["level=" + el.getAttribute("aria-level")];
+    return [];
+  }
+
+  function _snapElemNode(k, forceAbsorb) {
+    if (!k || k.nodeType !== 1) return null;
+    var tag = _tagOf(k);
+    if (_SKIP_TAGS[tag] || _isHidden(k)) return null;
+    var role = _snapRole(k);
+    var refWorthy = _isRefWorthy(k, role);
+    var kind = role || (refWorthy ? "clickable" : "container");
+    var named = refWorthy || SEMANTIC_ROLES[kind] || INTERACTIVE_ROLES[kind];
+    var name = named ? _accessibleName(k, role) : "";
+    var attrs = refWorthy ? _snapAttrs(k, role, tag) : [];
+    if (kind === "heading" && k.getAttribute) {
+      var lv = /^H([1-6])$/.exec(tag);
+      if (lv) attrs.push("level=" + lv[1]);
+      else if (k.getAttribute("aria-level")) attrs.push("level=" + k.getAttribute("aria-level"));
+    }
+    var childAbsorb = !!forceAbsorb || refWorthy || kind === "heading" || kind === "img";
+    var children = _snapCollect(k, childAbsorb, !!forceAbsorb);
+    return { kind: kind, name: _truncate(name, 120), attrs: attrs, children: children, el: refWorthy ? k : null, _dom: k };
+  }
+  function _snapCollect(node, absorbText, forceAbsorb) {
+    var out = [];
+    var kids = composedChildNodes(node);
+    for (var i = 0; i < kids.length; i++) {
+      var k = kids[i];
+      if (!k) continue;
+      if (k.nodeType === 3) {
+        if (absorbText) continue;
+        var raw = (k.nodeValue != null ? k.nodeValue : k.textContent);
+        var t = _collapseWs(raw);
+        if (!t) continue;
+        if (/^[\s\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]+$/.test(t)) continue;
+        out.push({ kind: "text", name: _truncate(t, 120), attrs: [], children: [], el: null, _dom: node });
+        continue;
+      }
+      var en = _snapElemNode(k, forceAbsorb);
+      if (en) out.push(en);
+    }
+    return out;
+  }
+  function _inViewport(el) {
+    if (!el || typeof el.getBoundingClientRect !== "function") return false;
+    var r;
+    try { r = el.getBoundingClientRect(); } catch (_) { return false; }
+    if (!r) return false;
+    var vw = (typeof window !== "undefined" && window.innerWidth) || 0;
+    var vh = (typeof window !== "undefined" && window.innerHeight) || 0;
+    return r.width > 0 && r.height > 0 && r.bottom > 0 && r.right > 0 && r.top < vh && r.left < vw;
+  }
+  function _snapFilterViewport(nodes) {
+    var out = [];
+    for (var i = 0; i < nodes.length; i++) {
+      var n = nodes[i];
+      var kids = (n.children && n.children.length) ? _snapFilterViewport(n.children) : [];
+      var selfVis = n._dom ? _inViewport(n._dom) : false;
+      if (selfVis || kids.length > 0) {
+        out.push({ kind: n.kind, name: n.name, attrs: n.attrs, children: kids, el: n.el, _dom: n._dom });
+      }
+    }
+    return out;
+  }
+  function _snapCountNodes(nodes) {
+    var total = 0;
+    for (var i = 0; i < nodes.length; i++) {
+      total += 1;
+      if (nodes[i].children && nodes[i].children.length) total += _snapCountNodes(nodes[i].children);
+    }
+    return total;
+  }
+  function _snapResolveScope(scope) {
+    if (scope === "page") {
+      var body = document.body || document.documentElement;
+      if (!body) throw gaError("snapshot: no document root available", "transient");
+      return { mode: "page", el: body, label: "page" };
+    }
+    if (scope === "viewport") {
+      var vbody = document.body || document.documentElement;
+      if (!vbody) throw gaError("snapshot: no document root available", "transient");
+      return { mode: "viewport", el: vbody, label: "viewport" };
+    }
+    var refId = parseRef(scope);
+    if (refId) {
+      return { mode: "element", el: _resolveRef(refId), label: "@" + refId };
+    }
+    var hits = queryAllComposed(scope);
+    if (hits.length === 0) throw gaError("scope selector not found: " + scope, "permanent");
+    if (hits.length > 1) {
+      throw gaError("scope selector matched " + hits.length + " elements; use a more specific selector", "permanent");
+    }
+    return { mode: "element", el: hits[0], label: scope };
+  }
+  function _snapCompress(nodes) {
+    var out = [];
+    for (var i = 0; i < nodes.length; i++) {
+      var n = nodes[i];
+      if (n.kind !== "text" && n.children && n.children.length) n.children = _snapCompress(n.children);
+      // rule 2: collapse empty container
+      if (n.kind === "container" && !n.name && !(n.attrs && n.attrs.length) && (!n.children || !n.children.length)) continue;
+      // rule 3: flatten single-child container
+      if (n.kind === "container" && !n.name && !(n.attrs && n.attrs.length) && !n.el &&
+          n.children && n.children.length === 1) {
+        out.push(n.children[0]);
+        continue;
+      }
+      out.push(n);
+    }
+    return out;
+  }
+  function _indentIsEven(text) {
+    var lines = String(text).split("\n");
+    for (var i = 0; i < lines.length; i++) {
+      var m = /^( *)/.exec(lines[i]);
+      if (m && (m[1].length % 2) !== 0) return false;
+    }
+    return true;
+  }
+  function _stripLocMetadata(text) {
+    var out = "";
+    var inQuote = false;
+    var i = 0;
+    var n = text.length;
+    while (i < n) {
+      var ch = text[i];
+      if (ch === '"' && (i === 0 || text[i - 1] !== "\\")) { inQuote = !inQuote; out += ch; i++; continue; }
+      if (!inQuote && ch === "[") {
+        var close = text.indexOf("]", i);
+        if (close > i) {
+          var meta = text.slice(i, close + 1);
+          out += meta.replace(/,\s*loc\s*=\s*[A-Za-z0-9_:-]+/g, "");
+          i = close + 1;
+          continue;
+        }
+      }
+      out += ch;
+      i++;
+    }
+    return out;
+  }
+
+  function _serializeSnapshot(nodes, opts, state) {
+    var lines = [];
+    var count = 0;
+    var chars = 0;
+    var truncated = false;
+    function emit(node, depth) {
+      if (truncated) return;
+      if (count >= opts.maxNodes) { truncated = true; return; }
+      var indent = "";
+      for (var d = 0; d < depth; d++) indent += "  ";
+      var line = indent + "- " + node.kind;
+      if (node.name) line += " " + _quote(node.name);
+      var suffix = "";
+      for (var a = 0; a < (node.attrs || []).length; a++) suffix += " " + node.attrs[a];
+      var refSuffix = node.el ? " [ref=e" + state.nextRef + "]" : "";
+      var full = line + refSuffix + suffix;
+      var add = full.length + (lines.length ? 1 : 0);
+      if (chars + add > opts.maxChars) { truncated = true; return; }
+      if (node.el) {
+        var refId = "e" + state.nextRef;
+        state.nextRef += 1;
+        _refs.refs[refId] = node.el;
+      }
+      lines.push(full);
+      chars += add;
+      count += 1;
+      var kids = node.children || [];
+      for (var j = 0; j < kids.length; j++) emit(kids[j], depth + 1);
+    }
+    for (var k = 0; k < nodes.length; k++) emit(nodes[k], 0);
+    return { lines: lines, count: count, truncated: truncated };
+  }
+  function snapshot(opts) {
+    opts = opts || {};
+    var maxNodes = Number(opts.maxNodes);
+    if (!isFinite(maxNodes) || maxNodes < 1) maxNodes = SNAPSHOT_DEFAULT_MAX_NODES;
+    if (maxNodes > 1000) maxNodes = 1000;
+    var maxChars = Number(opts.maxChars);
+    if (!isFinite(maxChars) || maxChars < 200) maxChars = SNAPSHOT_DEFAULT_MAX_CHARS;
+    if (maxChars > 50000) maxChars = 50000;
+    var includeText = opts.includeText !== false;
+    var scopeArg = (opts.scope == null || String(opts.scope).trim() === "") ? "page" : String(opts.scope).trim();
+    // Invariant: resolve scope (may use @eN from previous version) BEFORE resetting _refs.
+    var scopeInfo = _snapResolveScope(scopeArg);
+    _refs.version += 1;
+    _refs.refs = Object.create(null);
+    var forceAbsorb = !includeText;
+    var raw;
+    if (scopeInfo.mode === "element") {
+      var sn = _snapElemNode(scopeInfo.el, forceAbsorb);
+      if (sn && (sn.el || sn.kind !== "container")) raw = [sn];
+      else raw = _snapCollect(scopeInfo.el, forceAbsorb, forceAbsorb);
+    } else {
+      raw = _snapCollect(scopeInfo.el, forceAbsorb, forceAbsorb);
+      if (scopeInfo.mode === "viewport") raw = _snapFilterViewport(raw);
+    }
+    var tree = _snapCompress(raw);
+    var totalNodes = _snapCountNodes(tree);
+    var state = { nextRef: 1 };
+    var res = _serializeSnapshot(tree, { maxNodes: maxNodes, maxChars: maxChars }, state);
+    var text = res.lines.join("\n");
+    if (_indentIsEven(text)) text = _stripLocMetadata(text);
+    var omittedNodes = totalNodes - res.count;
+    var isTruncated = !!(res.truncated || omittedNodes > 0);
+    if (isTruncated) text += (text ? "\n" : "") + "... [truncated]";
+    var out = {
+      ok: true,
+      version: _refs.version,
+      scope: scopeInfo.label,
+      includeText: includeText,
+      url: (typeof location !== "undefined" && location.href) ? String(location.href) : "",
+      title: (typeof document !== "undefined" && document.title) ? String(document.title) : "",
+      snapshot: text,
+      refs: state.nextRef - 1,
+      nodes: res.count,
+      truncated: isTruncated,
+      chars: text.length,
+      totalNodes: totalNodes,
+      omittedNodes: omittedNodes
+    };
+    if (isTruncated) {
+      out.hint = "snapshot truncated: showing " + res.count + "/" + totalNodes +
+        " nodes, " + text.length + "/" + maxChars +
+        " chars. Zoom in with scope=\"<css|@eN>\", raise maxChars (<=50000)/maxNodes (<=1000), or set includeText:false.";
+    }
+    return out;
+  }
+
+  function sleep(ms) {
+    var n = Number(ms);
+    if (!isFinite(n) || n < 0) n = 0;
+    if (n > 30000) n = 30000;
+    return new Promise(function (resolve) { setTimeout(resolve, n); });
+  }
+
+  function cdp(calls, timeoutMs) {
+    return new Promise(function (resolve, reject) {
+      if (!Array.isArray(calls) || calls.length < 1 || calls.length > 16) {
+        reject(gaError("cdp: calls must be an array with 1..16 entries", "permanent"));
+        return;
+      }
+      for (var i = 0; i < calls.length; i++) {
+        if (!calls[i] || !CDP_WHITELIST[calls[i].method]) {
+          reject(gaError("cdp: method not allowed: " + (calls[i] && calls[i].method), "permanent"));
+          return;
+        }
+      }
+      var id = "ga_" + Date.now() + "_" + Math.random().toString(36).slice(2);
+      var timer = null;
+      var done = false;
+      function finish() {
+        if (done) return;
+        done = true;
+        if (timer) clearTimeout(timer);
+        window.removeEventListener("message", onMsg);
+      }
+      function onMsg(ev) {
+        if (ev.source !== window) return;
+        var d = ev.data;
+        if (!d || d.__gaCdpResp !== id) return;
+        finish();
+        if (d.ok) resolve(d.results || []);
+        else reject(gaError("受信桥不可用，请重载扩展（" + (d.error || "CDP relay failed") + "）", "transient"));
+      }
+      var ms = Number(timeoutMs);
+      if (!isFinite(ms) || ms <= 0) ms = 10000;
+      timer = setTimeout(function () {
+        finish();
+        reject(gaError("受信桥不可用或超时，请重载扩展（trusted CDP relay unavailable）", "transient"));
+      }, ms);
+      window.addEventListener("message", onMsg);
+      window.postMessage({ __gaCdpReq: id, calls: calls }, "*");
+    });
+  }
+
+  async function cdpCall(method, params) {
+    var r = await cdp([{ method: method, params: params || {} }]);
+    return r[0];
+  }
+
+  function queryUnique(sel) {
+    if (typeof sel !== "string" || !sel.trim()) {
+      throw gaError("selector must be a non-empty string", "permanent");
+    }
+    var refId = parseRef(sel);
+    if (refId) return _resolveRef(refId);
+    var list = queryAllComposed(sel.trim());
+    if (list.length !== 1) {
+      throw gaError("selector must match exactly 1 element, matched " + list.length + ": " + sel,
+                    list.length > 1 ? "permanent" : "transient");
+    }
+    return list[0];
+  }
+
+  function isDisabled(el) {
+    if (!_isElement(el)) return false;
+    return _hasNativeDisabled(el) || _isAriaDisabled(el);
+  }
+
+  function isEditable(el) {
+    if (isDisabled(el) || el.readOnly) return false;
+    if (el.isContentEditable) return true;
+    var tag = (el.tagName || "").toUpperCase();
+    if (tag === "TEXTAREA") return true;
+    if (tag === "INPUT") {
+      var t = (el.type || "text").toLowerCase();
+      return ["text", "search", "email", "url", "tel", "password", "number", "date",
+              "datetime-local", "month", "week", "time"].indexOf(t) >= 0;
+    }
+    return false;
+  }
+
+  function rectOf(el) {
+    if (!el || !el.getBoundingClientRect) throw gaError("element not found", "transient");
+    try { el.scrollIntoView({ block: "center", inline: "center", behavior: "auto" }); } catch (_) {}
+    var cs = window.getComputedStyle ? getComputedStyle(el) : null;
+    if (cs && (cs.visibility === "hidden" || cs.display === "none")) {
+      throw gaError("element has zero size or is not visible", "transient");
+    }
+    var rects = [];
+    if (typeof el.getClientRects === "function") {
+      var raw = el.getClientRects() || [];
+      for (var i = 0; i < raw.length; i++) {
+        var q = raw[i];
+        if (q && q.width > 0 && q.height > 0) rects.push(q);
+      }
+    }
+    if (!rects.length) {
+      var b = el.getBoundingClientRect();
+      if (b && b.width > 0 && b.height > 0) rects.push(b);
+    }
+    if (!rects.length) throw gaError("element has zero size or is not visible", "transient");
+    var best = null;
+    var bestInfo = null;
+    for (var j = 0; j < rects.length; j++) {
+      var info = _clipToViewport(rects[j]);
+      if (info.area > 0 && (!bestInfo || info.area > bestInfo.area)) { best = rects[j]; bestInfo = info; }
+    }
+    if (!best) throw gaError("element center is outside the viewport", "transient");
+    var x = bestInfo.left + bestInfo.width / 2;
+    var y = bestInfo.top + bestInfo.height / 2;
+    var hit = hitElementAtPoint(x, y);
+    if (!_isHitAllowed(el, hit)) {
+      throw gaError("element is obscured at center (" + Math.round(x) + "," + Math.round(y) + ") by " +
+                    describeHitTarget(hit) + " intercepts pointer events", "transient");
+    }
+    return { x: Math.round(x), y: Math.round(y), width: Math.round(best.width), height: Math.round(best.height) };
+  }
+
+  function _mouseCalls(pos, clickCount) {
+    return [
+      { method: "Emulation.setFocusEmulationEnabled", params: { enabled: true } },
+      { method: "Input.dispatchMouseEvent", params: { type: "mouseMoved", x: pos.x, y: pos.y, button: "none", buttons: 0 } },
+      { method: "Input.dispatchMouseEvent", params: { type: "mousePressed", x: pos.x, y: pos.y, button: "left", buttons: 1, clickCount: clickCount || 1 } },
+      { method: "Input.dispatchMouseEvent", params: { type: "mouseReleased", x: pos.x, y: pos.y, button: "left", buttons: 0, clickCount: clickCount || 1 } }
+    ];
+  }
+
+  function _clampNum(v, fallback, minV, maxV) {
+    var n = (v == null || v === "") ? NaN : Number(v);
+    if (!isFinite(n)) n = fallback;
+    if (n < minV) n = minV;
+    if (n > maxV) n = maxV;
+    return n;
+  }
+
+  async function _actionGate(prepare, opts) {
+    opts = opts || {};
+    var timeoutMs = _clampNum(opts.timeoutMs, ACTION_WAIT_DEFAULT_MS, 0, ACTION_WAIT_MAX_MS);
+    var intervalMs = _clampNum(opts.intervalMs, ACTION_POLL_DEFAULT_MS, 20, 1000);
+    var t0 = Date.now();
+    var attempts = 0;
+    while (true) {
+      attempts += 1;
+      try {
+        var val = await prepare();
+        return { value: val, attempts: attempts, waitedMs: Date.now() - t0 };
+      } catch (e) {
+        var retryable = e && e.kind === "transient" && e.code !== "ref_unknown";
+        var elapsed = Date.now() - t0;
+        var remain = timeoutMs - elapsed;
+        if (!retryable || remain <= 0) {
+          if (attempts > 1 || (retryable && remain <= 0)) {
+            e.message += " (auto-wait: " + attempts + " attempt(s) in " + elapsed + "ms)";
+          }
+          throw e;
+        }
+        await sleep(Math.min(intervalMs, remain));
+      }
+    }
+  }
+
+  async function click(selector, opts) {
+    opts = opts || {};
+    var prep = await _actionGate(function () {
+      var el = queryUnique(selector);
+      if (isDisabled(el)) throw gaError("element is disabled: " + selector, "transient");
+      var pos = rectOf(el);
+      return { el: el, pos: pos };
+    }, opts);
+    var el = prep.value.el;
+    var pos = prep.value.pos;
+    var trusted = opts.trusted !== false;
+    if (!trusted) {
+      try { el.focus(); } catch (_) {}
+      el.click();
+      return { ok: true, trusted: false, selector: selector, x: pos.x, y: pos.y,
+               attempts: prep.attempts, waitedMs: prep.waitedMs };
+    }
+    await cdp(_mouseCalls(pos, opts.clickCount || 1));
+    return { ok: true, trusted: true, selector: selector, x: pos.x, y: pos.y,
+             attempts: prep.attempts, waitedMs: prep.waitedMs };
+  }
+
+  async function type(selector, text, opts) {
+    opts = opts || {};
+    if (typeof text !== "string") throw gaError("text must be a string", "permanent");
+    if (text.length > 10000) throw gaError("text too long (>10000 chars)", "permanent");
+    var prep = await _actionGate(function () {
+      var el = queryUnique(selector);
+      if (!isEditable(el)) throw gaError("element is not editable or is disabled/readonly: " + selector, "transient");
+      var pos = rectOf(el);
+      return { el: el, pos: pos };
+    }, opts);
+    var el = prep.value.el;
+    var pos = prep.value.pos;
+    var trusted = opts.trusted !== false;
+    if (!trusted) {
+      try { el.focus(); } catch (_) {}
+      if (el.isContentEditable) {
+        el.textContent = text;
+      } else {
+        var proto = el.tagName === "TEXTAREA" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+        var desc = Object.getOwnPropertyDescriptor(proto, "value");
+        if (desc && desc.set) desc.set.call(el, text); else el.value = text;
+      }
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+      el.dispatchEvent(new Event("change", { bubbles: true }));
+      return { ok: true, trusted: false, selector: selector, x: pos.x, y: pos.y, textLength: text.length,
+               attempts: prep.attempts, waitedMs: prep.waitedMs };
+    }
+    var calls = _mouseCalls(pos, 1);
+    calls.push({ method: "Input.insertText", params: { text: text } });
+    await cdp(calls);
+    return { ok: true, trusted: true, selector: selector, x: pos.x, y: pos.y, textLength: text.length,
+             attempts: prep.attempts, waitedMs: prep.waitedMs };
+  }
+
+  async function press(key, opts) {
+    opts = opts || {};
+    var def = KEY_DEFS[key];
+    if (!def) throw gaError("key not in whitelist: " + key, "permanent");
+    var base = {
+      key: def[0],
+      code: def[1],
+      windowsVirtualKeyCode: def[2],
+      nativeVirtualKeyCode: def[2]
+    };
+    var kd = { type: "keyDown", key: def[0], code: def[1],
+               windowsVirtualKeyCode: def[2], nativeVirtualKeyCode: def[2] };
+    if (def[3] !== null) { kd.text = def[3]; kd.unmodifiedText = def[3]; }
+    var calls = [
+      { method: "Emulation.setFocusEmulationEnabled", params: { enabled: true } },
+      { method: "Input.dispatchKeyEvent", params: Object.assign({ type: "rawKeyDown" }, base) },
+      { method: "Input.dispatchKeyEvent", params: kd },
+      { method: "Input.dispatchKeyEvent", params: Object.assign({ type: "keyUp" }, base) }
+    ];
+    await cdp(calls);
+    return { ok: true, key: key };
+  }
+
+  function read(selector, opts) {
+    opts = opts || {};
+    var el = queryUnique(selector);
+    var maxLen = Number(opts.max);
+    if (!isFinite(maxLen) || maxLen < 1) maxLen = 2000;
+    if (maxLen > 10000) maxLen = 10000;
+    var full = el.textContent || "";
+    full = full.trim();
+    var truncated = full.length > maxLen;
+    var text = truncated ? full.slice(0, maxLen) : full;
+    return { ok: true, selector: selector, text: text, truncated: truncated, length: full.length };
+  }
+
+  function _pageText() {
+    if (document.body) return document.body.innerText || document.body.textContent || "";
+    return document.documentElement ? (document.documentElement.innerText || document.documentElement.textContent || "") : "";
+  }
+
+  function verify(condition) {
+    if (!condition || typeof condition !== "object") {
+      throw gaError("condition must be an object {type, value}", "permanent");
+    }
+    var type = condition.type;
+    var value = condition.value;
+    if (type === "text_contains") return _pageText().indexOf(String(value)) >= 0;
+    if (type === "text_not_contains") return _pageText().indexOf(String(value)) < 0;
+    if (type === "url_contains") return location.href.indexOf(String(value)) >= 0;
+    if (type === "element_exists" || type === "element_missing") {
+      var v = String(value);
+      var rid = parseRef(v);
+      var found = false;
+      if (rid) {
+        try { _resolveRef(rid); found = true; } catch (e) { found = false; }
+      } else {
+        found = queryAllComposed(v).length > 0;
+      }
+      return type === "element_exists" ? found : !found;
+    }
+    throw gaError("unsupported condition type: " + type +
+      " (use text_contains/text_not_contains/element_exists/element_missing/url_contains)", "permanent");
+  }
+
+  async function wait(condition, timeoutMs, intervalMs) {
+    var timeout = Number(timeoutMs);
+    if (!isFinite(timeout) || timeout < 1) timeout = 5000;
+    if (timeout > 30000) timeout = 30000;
+    var interval = Number(intervalMs);
+    if (!isFinite(interval) || interval < 20) interval = 100;
+    var start = Date.now();
+    while (true) {
+      var ok = false;
+      try { ok = verify(condition); } catch (e) { throw e; }
+      if (ok) return { ok: true, elapsed_ms: Date.now() - start, condition: condition.type };
+      if (Date.now() - start >= timeout) {
+        throw gaError("wait timeout after " + timeout + "ms: " + JSON.stringify(condition), "transient");
+      }
+      await sleep(interval);
+    }
+  }
+
+  async function shot(opts) {
+    opts = opts || {};
+    var params = { format: "png", fromSurface: true, captureBeyondViewport: false };
+    var res = await cdpCall("Page.captureScreenshot", params);
+    if (!res || !res.data) throw gaError("Page.captureScreenshot returned no data", "transient");
+    return { ok: true, mime: "image/png", dataUrl: "data:image/png;base64," + res.data };
+  }
+
+  return {
+    cdp: cdp,
+    cdpCall: cdpCall,
+    click: click,
+    type: type,
+    press: press,
+    read: read,
+    verify: verify,
+    wait: wait,
+    sleep: sleep,
+    shot: shot,
+    snapshot: snapshot
+  };
+})();
+"""
+
+def _ga_is_cmd_envelope(script):
+    if not isinstance(script, str): return False
+    t = script.strip()
+    if not t.startswith("{"): return False
+    try:
+        obj = json.loads(t)
+        return isinstance(obj, dict) and "cmd" in obj
+    except Exception:
+        return False
+
+def _ga_split_phases(script):
+    text = script.replace("\r\n", "\n").replace("\r", "\n")
+    phases, cur = [], []
+    for line in text.split("\n"):
+        if line.strip() == _GA_PHASES_MARKER:
+            phases.append("\n".join(cur).strip("\n"))
+            cur = []
+        else:
+            cur.append(line)
+    phases.append("\n".join(cur).strip("\n"))
+    phases = [x for x in phases if x.strip()]
+    return phases if phases else [""]
+
+def _ga_origin(url):
+    try:
+        from urllib.parse import urlsplit
+        u = urlsplit(str(url or ""))
+        if u.scheme and u.netloc:
+            host = u.hostname or ""
+            if ":" in host and not host.startswith("["): host = "[" + host + "]"
+            return f"{u.scheme}://{host}" + (f":{u.port}" if u.port else "")
+        return u.scheme or "null"
+    except Exception:
+        return "null"
+
+def _ga_location_probe(driver):
+    try:
+        r = driver.execute_js(_GA_PROBE_JS)
+    except Exception:
+        return None
+    if not isinstance(r, dict): return None
+    d = r.get("data") if "data" in r else None
+    return d if isinstance(d, dict) else None
+
+def _ga_wait_ready(driver, timeout_s=3.0, settle_s=0.0):
+    if settle_s and settle_s > 0:
+        time.sleep(settle_s)
+    deadline = time.time() + max(0.1, float(timeout_s))
+    while True:
+        info = _ga_location_probe(driver)
+        if info and info.get("url") and str(info.get("readyState", "")) in ("interactive", "complete"):
+            return info
+        if time.time() >= deadline:
+            return None
+        time.sleep(0.1)
+
+def _ga_persist_shots(value, run_id=None):
+    """Write data:image/png;base64 payloads to temp/ga_evidence/<run_id>/shots/ and return paths only."""
+    state = {"dir": None, "n": 0}
+    def out_dir():
+        if state["dir"] is None:
+            rid = run_id or (time.strftime("%Y%m%d_%H%M%S") + "_" + str(os.getpid()))
+            d = os.path.join(os.path.dirname(os.path.abspath(__file__)), "temp", "ga_evidence", rid, "shots")
+            os.makedirs(d, exist_ok=True)
+            state["dir"] = d
+        return state["dir"]
+    def save(s):
+        payload = s.split(",", 1)[1] if "," in s else ""
+        data = base64.b64decode(payload)
+        state["n"] += 1
+        path = os.path.join(out_dir(), "shot_%02d.png" % state["n"])
+        with open(path, "wb") as f:
+            f.write(data)
+        return {"type": "image_path", "path": path, "bytes": len(data), "mime": "image/png"}
+    def walk(v):
+        if isinstance(v, str):
+            if v.startswith("data:image/png;base64,") and len(v) > 64:
+                return save(v)
+            return v
+        if isinstance(v, dict):
+            out = {}
+            for k, val in v.items():
+                if k == "dataUrl" and isinstance(val, str) and val.startswith("data:image/png;base64,"):
+                    saved = save(val)
+                    out["path"] = saved["path"]
+                    out["bytes"] = saved["bytes"]
+                    out["mime"] = "image/png"
+                else:
+                    out[k] = walk(val)
+            return out
+        if isinstance(v, list):
+            return [walk(x) for x in v]
+        return v
+    return walk(value), state["n"]
+
+def _ga_normalize_error(err):
+    """M1: keep bridge/helper errors structured -> (readable_msg, info_dict).
+
+    The extension bridge / page helper raises errors as a dict
+    {name, message, stack, kind?, code?}. Do not flatten that to str(dict):
+    return a readable message plus a normalized info dict (stack kept as the
+    first line, truncated to 200 chars, to avoid minified eval noise).
+    """
+    if isinstance(err, dict):
+        name = err.get('name') or 'Error'
+        message = err.get('message')
+        if message is None:
+            message = err.get('error') or err.get('msg') or err.get('detail')
+        if message is None:
+            message = str(err)
+        message = str(message)
+        info = {'name': str(name), 'message': message}
+        stack = err.get('stack')
+        if stack:
+            info['stack'] = str(stack).splitlines()[0][:200]
+        for k in ('kind', 'code'):
+            v = err.get(k)
+            if v is not None and str(v).strip():
+                info[k] = str(v)
+        return message, info
+    text = str(err)
+    return text, {'name': 'Error', 'message': text}
 
 
 def execute_js_rich(script, driver, no_monitor=False):
@@ -1008,21 +2310,73 @@ def execute_js_rich(script, driver, no_monitor=False):
         except Exception:
             try: last_html = get_html(driver, cutlist=False, extra_js=temp_monitor_js, maxchars=9999999)
             except: pass
-    result = None;  error_msg = None;  reloaded = False; newTabs = []
+    result = None;  error_msg = None;  error_info = None;  reloaded = False; newTabs = []
+    phases_summary = None
     before_sids = set(driver.get_session_dict().keys()); response = {}
     try:
         print(f"Executing: {script[:250]} ...")
-        response = driver.execute_js(script)
-        result = response['data'] if 'data' in response else response.get('result')
-        if response.get('closed', 0) == 1: reloaded = True
-        # Round-1: the settle is a fixed blind sleep(1) that runs after the no_monitor
-        # early-return below. No in-page probe is issued on this default path (a probe
-        # RPC is wasted on hidden tabs); see the sleep(1) note before the collect.
+        _script = script if isinstance(script, str) else str(script)
+        _is_envelope = _ga_is_cmd_envelope(_script)
+        if _is_envelope:
+            # Preserve the driver JSON cmd-envelope protocol unchanged.
+            response = driver.execute_js(_script)
+            result = response['data'] if 'data' in response else response.get('result')
+            if response.get('closed', 0) == 1: reloaded = True
+        else:
+            _phases = _ga_split_phases(_script)
+            if len(_phases) <= 1:
+                # Single-phase: inline helper prelude only, zero extra host RPC.
+                _code = _GA_HELPERS_JS + "\n" + (_phases[0] if _phases else _script)
+                response = driver.execute_js(_code)
+                result = response['data'] if 'data' in response else response.get('result')
+                if response.get('closed', 0) == 1: reloaded = True
+            else:
+                _initial = _ga_wait_ready(driver, timeout_s=3.0, settle_s=0.0)
+                if not _initial or not _initial.get('url'):
+                    raise RuntimeError("multi-phase script: cannot read initial page location")
+                _initial_origin = _ga_origin(_initial.get('url'))
+                _last_url = _initial.get('url')
+                phases_summary = []
+                result = None
+                for _idx, _phase in enumerate(_phases):
+                    _resp = driver.execute_js(_GA_HELPERS_JS + "\n" + _phase)
+                    response = _resp if isinstance(_resp, dict) else {}
+                    _closed = response.get('closed', 0) == 1
+                    if _closed: reloaded = True
+                    _val = response['data'] if 'data' in response else response.get('result')
+                    if _idx == len(_phases) - 1:
+                        result = _val
+                    _rec = {"index": _idx + 1, "ok": True}
+                    if _closed: _rec["navigated"] = True
+                    # Multi-phase only: allow an in-flight navigation to begin, wait for the
+                    # document to become ready, and enforce same-origin continuation.
+                    _info = _ga_wait_ready(driver, timeout_s=3.0,
+                                           settle_s=0.12 if _idx < len(_phases) - 1 else 0.03)
+                    if _info is None:
+                        raise RuntimeError(f"phase {_idx + 1}: navigation did not become ready within 3s")
+                    _url = _info.get('url') or _last_url
+                    _origin = _ga_origin(_url)
+                    if _initial_origin and _origin != _initial_origin:
+                        raise RuntimeError(f"cross-origin navigation blocked in multi-phase script: {_initial_origin} -> {_origin}")
+                    if _url != _last_url:
+                        _rec["url_changed"] = True; reloaded = True
+                    _last_url = _url
+                    _rec["url"] = _url
+                    phases_summary.append(_rec)
     except Exception as e:
-        error = e.args[0] if e.args else str(e)
-        if isinstance(error, dict): error.pop('stack', None)
-        error_msg = str(error)
+        _raw_error = e.args[0] if e.args else str(e)
+        try:
+            error_msg, error_info = _ga_normalize_error(_raw_error)
+        except NameError:
+            # AST-extracted stub test env may not define the module helper.
+            _txt = "" if _raw_error is None else str(_raw_error)
+            error_msg, error_info = (_txt if _txt else "script failed"), {'name': 'Error', 'message': _txt}
         print(f"Error: {error_msg}")
+    try:
+        if result is not None and not _ga_is_cmd_envelope(script if isinstance(script, str) else str(script)):
+            result, _shot_count = _ga_persist_shots(result)
+    except Exception as _e:
+        print(f"Shot persist warning: {_e}")
     # Legacy status describes the wrapper, not whether the intended action succeeded.
     execution_status = ('failed' if error_msg is not None else
                         'result_received' if 'data' in response else 'unverifiable')
@@ -1032,6 +2386,8 @@ def execute_js_rich(script, driver, no_monitor=False):
         "js_return": result,
         "tab_id": driver.default_session_id
     }
+    if phases_summary is not None:
+        rr['phases'] = phases_summary
     if execution_status == 'unverifiable':
         rr['execution_note'] = "未收到脚本执行结果；不能据此确认动作成功，请先检查页面状态，避免盲目重试。"
     if reloaded: rr['reloaded'] = reloaded
@@ -1043,7 +2399,12 @@ def execute_js_rich(script, driver, no_monitor=False):
             newTabs = [{'id': k, 'url': v} for k, v in new_sids.items()]
             rr['newTabs'] = newTabs
             rr['suggestion'] = "页面已刷新，以上新标签页在执行期间连接。"
-    if error_msg is not None: rr['error'] = error_msg
+    if error_msg is not None:
+        rr['error'] = error_msg
+        if error_info:
+            if error_info.get('kind'): rr['kind'] = error_info['kind']
+            if error_info.get('code'): rr['code'] = error_info['code']
+            rr['error_info'] = error_info
     if no_monitor: return rr
     # Round-4 visible-tab fast path: when the baseline reported the tab is VISIBLE
     # (document.hidden === False) and no reload/newTabs invalidated the baseline, replace the
@@ -1115,3 +2476,48 @@ def execute_js_rich(script, driver, no_monitor=False):
             diff_summary = "页面变化监控不可用"
         rr['diff'] = diff_summary
     return rr
+def semantic_snapshot(driver, opts=None):
+    opts_js = {}
+    if isinstance(opts, dict):
+        for k in ("scope", "includeText", "maxNodes", "maxChars"):
+            if k in opts and opts[k] is not None:
+                opts_js[k] = opts[k]
+    script = "return await __ga.snapshot(" + json.dumps(opts_js, ensure_ascii=False) + ");"
+    rr = execute_js_rich(script, driver, no_monitor=True)
+    if rr.get("status") == "failed":
+        out = {
+            "ok": False,
+            "status": "failed",
+            "mode": "semantic",
+            "error": rr.get("error") or "semantic snapshot failed",
+            "tab_id": rr.get("tab_id"),
+        }
+        for k in ("kind", "code"):
+            if rr.get(k) is not None: out[k] = rr[k]
+        return out
+    ret = rr.get("js_return")
+    if not isinstance(ret, dict):
+        return {
+            "ok": False,
+            "status": "failed",
+            "mode": "semantic",
+            "error": "semantic snapshot returned non-object payload",
+            "tab_id": rr.get("tab_id"),
+        }
+    if ret.get("ok") is False:
+        out = {
+            "ok": False,
+            "status": "failed",
+            "mode": "semantic",
+            "error": ret.get("error") or "semantic snapshot failed",
+            "tab_id": rr.get("tab_id"),
+        }
+        for k in ("kind", "code"):
+            if ret.get(k) is not None: out[k] = ret[k]
+        return out
+    out = dict(ret)
+    out["status"] = "success"
+    out["mode"] = "semantic"
+    if "tab_id" in rr:
+        out["tab_id"] = rr["tab_id"]
+    return out

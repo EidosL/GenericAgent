@@ -181,7 +181,8 @@ function buildExecScript(code, errorHandler) {
       const lastLine = lines.length > 0 ? lines[lines.length - 1].trim() : '';
       const AsyncFunction = Object.getPrototypeOf(async function(){}).constructor;
       let r;
-      function _air(c) { const ls = c.split(/\\r?\\n/); let i = ls.length - 1; while (i >= 0 && !ls[i].trim()) i--; if (i < 0) return c; const t = ls[i].trim(); if (/^(return |return;|return$|let |const |var |if |if\\(|for |for\\(|while |while\\(|switch|try |throw |class |function |async |import |export |\\/\\/|})/.test(t)) return c; ls[i] = ls[i].match(/^(\\s*)/)[1] + 'return ' + t; return ls.join('\\n'); }
+      function _air(c) { const ls = c.split(/\\r?\\n/); let i = ls.length - 1; while (i >= 0 && !ls[i].trim()) i--; if (i < 0) return c; const raw = ls[i]; const t = raw.trim(); if (/^(return |return;|return$|let |const |var |if |if\\(|for |for\\(|while |while\\(|switch|try |throw |class |function |async |import |export |\\/\\/|})/.test(t)) return c; if (_hasTopReturn(t)) return c; ls[i] = raw.match(/^(\\s*)/)[1] + 'return ' + t; return ls.join('\\n'); }
+      function _hasTopReturn(s) { let d = 0, i = 0, n = s.length, prev = ';'; while (i < n) { const ch = s[i], nx = s[i + 1]; if (ch === '/' && nx === '/') break; if (ch === '/' && nx === '*') { const e2 = s.indexOf('*/', i + 2); if (e2 < 0) break; i = e2 + 2; continue; } if (ch === '"' || ch === "'" || ch === '\\u0060') { let j = i + 1; while (j < n) { if (s[j] === '\\\\') { j += 2; continue; } if (s[j] === ch) break; j++; } i = j + 1; prev = 'v'; continue; } if (ch === '/' && /[([{,;:=!&|?+*%<>~^-]/.test(prev)) { let j = i + 1, cls = false; while (j < n) { const c2 = s[j]; if (c2 === '\\\\') { j += 2; continue; } if (c2 === '[') cls = true; else if (c2 === ']') cls = false; else if (c2 === '/' && !cls) break; j++; } i = j + 1; while (i < n && /[a-z]/i.test(s[i])) i++; prev = 'v'; continue; } if (ch === '(' || ch === '{' || ch === '[') { d++; prev = ch; i++; continue; } if (ch === ')' || ch === '}' || ch === ']') { d--; prev = ch; i++; continue; } if (d === 0 && /[A-Za-z_$]/.test(ch)) { let j = i; while (j < n && /[\\w$]/.test(s[j])) j++; const w = s.slice(i, j); if (w === 'return') return true; prev = 'v'; i = j; continue; } if (!/\\s/.test(ch)) prev = ch; i++; } return false; }
       if (lastLine.startsWith('return')) {
         r = await (new AsyncFunction(jsCode))();
       } else {
@@ -199,14 +200,20 @@ function buildExecScript(code, errorHandler) {
 function buildPageScript(code) {
   return buildExecScript(code, `
       const errMsg = e.message || String(e);
-      return { ok: false, error: { name: e.name || 'Error', message: errMsg, stack: e.stack || '' },
+      const errObj = { name: e.name || 'Error', message: errMsg, stack: e.stack || '' };
+      if (e && typeof e.kind === 'string') errObj.kind = e.kind;
+      if (e && typeof e.code === 'string') errObj.code = e.code;
+      return { ok: false, error: errObj,
         csp: errMsg.includes('Refused to evaluate') || errMsg.includes('unsafe-eval') || errMsg.includes('Content Security Policy') };
   `);
 }
 
 function buildCdpScript(code) {
   return buildExecScript(code, `
-      return { ok: false, error: { name: e.name || 'Error', message: e.message || String(e), stack: e.stack || '' } };
+      const errObj = { name: e.name || 'Error', message: e.message || String(e), stack: e.stack || '' };
+      if (e && typeof e.kind === 'string') errObj.kind = e.kind;
+      if (e && typeof e.code === 'string') errObj.code = e.code;
+      return { ok: false, error: errObj };
   `);
 }
 

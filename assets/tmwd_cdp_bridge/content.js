@@ -1,3 +1,38 @@
+;(function(){ // Trusted CDP relay for __ga helper: page window -> extension service worker.
+  if (window.__gaCdpRelayInstalled) return;
+  window.__gaCdpRelayInstalled = true;
+  const ALLOWED = {
+    'Emulation.setFocusEmulationEnabled': 1,
+    'Input.dispatchMouseEvent': 1,
+    'Input.insertText': 1,
+    'Input.dispatchKeyEvent': 1,
+    'Page.captureScreenshot': 1
+  };
+  window.addEventListener('message', function(ev){
+    if (ev.source !== window) return;
+    const d = ev.data;
+    if (!d || typeof d !== 'object' || typeof d.__gaCdpReq !== 'string') return;
+    const id = d.__gaCdpReq;
+    if (!/^ga_[A-Za-z0-9_]{1,64}$/.test(id)) return;
+    const fail = (msg) => window.postMessage({__gaCdpResp:id, ok:false, error:msg}, '*');
+    const calls = d.calls;
+    if (!Array.isArray(calls) || calls.length < 1 || calls.length > 16) return fail('calls must be 1..16');
+    if (typeof chrome === 'undefined' || !chrome.runtime || !chrome.runtime.sendMessage) return fail('extension runtime unavailable (reload extension)');
+    const commands = [];
+    for (const c of calls) {
+      if (!c || typeof c.method !== 'string' || !ALLOWED[c.method]) return fail('method not allowed');
+      commands.push({cmd:'cdp', method:c.method, params:(c.params && typeof c.params === 'object') ? c.params : {}});
+    }
+    try {
+      chrome.runtime.sendMessage({cmd:'batch', commands}, function(res){
+        if (chrome.runtime.lastError) return fail(chrome.runtime.lastError.message || 'runtime error');
+        if (!res || res.ok === false) return fail((res && res.error) || 'batch failed');
+        window.postMessage({__gaCdpResp:id, ok:true, results: Array.isArray(res.results) ? res.results : []}, '*');
+      });
+    } catch (e) { fail(e && e.message ? e.message : 'sendMessage failed'); }
+  });
+})();
+
 ;(function(){ if (/streamlit/i.test(document.title)) return;
 
 // Remove meta CSP tags
