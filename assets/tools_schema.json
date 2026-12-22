@@ -383,13 +383,13 @@
     "type": "function",
     "function": {
       "name": "update_working_checkpoint",
-      "description": "Short-term working notepad (auto-injected each turn). Call early/mid task only when there is non-obvious state worth keeping. When: (1) after reading SOP — store needs & constraints (skip tasks <5 steps); (2) before subtask switch / context flush; (3) after repeated failures — re-read SOP and store new findings; (4) on new task — replace notepad, drop old progress, keep still-valid constraints.\n\nDon't call: tasks <5 steps, greetings, or when the task is done (use start_long_term_update instead).",
+      "description": "Short-term working notepad (auto-injected each turn). Call early/mid task only when there is non-obvious state worth keeping. When: (1) after reading SOP — store needs & constraints (skip tasks <5 steps); (2) before subtask switch / context flush; (3) after repeated failures — re-read SOP and store new findings; (4) on new task — replace notepad, drop old progress, keep still-valid constraints.\n\nDon't call: tasks <5 steps, greetings, or when the task is done (use start_long_term_update instead). Call update_working_checkpoint before the context approaches its trim limit; if a [STEERING] notice appears in the prompt, update now. Hard cap: key_info over 2048 chars is rejected and the previous checkpoint is kept; above 1536 chars merge or drop stale entries first.",
       "parameters": {
         "type": "object",
         "properties": {
           "key_info": {
             "type": "string",
-            "description": "Replaces current notepad (<200 tokens). Incremental update: review existing, keep valid, add/remove/modify. Use this compact structure (omit empty sections):\n## Goal — one-line current task\n## Requirements & Constraints — user requirements, constraints, pitfalls, key parameters, exact file paths\n## Progress — Done: / In progress: / Blocked:\n## Decisions — decisions and rationale\n## Next — next concrete action\nStore only non-obvious state worth carrying. Don't store: ephemeral info, obvious context, old task info when user switched tasks. Prefer over-updating over losing key info"
+            "description": "Replaces current notepad (<200 tokens). Incremental update: review existing, keep valid, add/remove/modify. Use this compact structure (omit empty sections):\n## Goal — one-line current task\n## Requirements & Constraints — user requirements, constraints, pitfalls, key parameters, exact file paths\n## Progress — Done: / In progress: / Blocked:\n## Decisions — decisions and rationale\n## Next — next concrete action\nStore only non-obvious state worth carrying. Don't store: ephemeral info, obvious context, old task info when user switched tasks. Prefer over-updating over losing key info. If hard constraints / do-not-touch items / red lines exist (e.g. files not to modify, processes not to kill, read-only boundaries), always keep a separate ## Requirements & Constraints section — never merge it into ## Goal or drop it to save chars."
           }
         }
       }

@@ -45,7 +45,9 @@ def reference(obj, skip=False):
 @pytest.mark.parametrize('turn', range(1, 10))
 @pytest.mark.parametrize('length', [0, 1, 29, 30, 31, 300])
 @pytest.mark.parametrize('key', ['', '状态🙂\n<key_info>quoted</key_info>'])
-def test_exact_prompt(turn, length, key):
+def test_exact_prompt(turn, length, key, monkeypatch):
+    # Steering card disabled -> anchor prompt falls back to inline <key_info>.
+    monkeypatch.setenv('GA_STEERING_CARD', '0')
     lines = [('[USER] 请求' if i % 7 == 0 else '[Agent] 验证🙂') + str(i) for i in range(length)]
     obj = handler(turn, lines, key, verbose=True)
     before = list(lines)
@@ -53,6 +55,15 @@ def test_exact_prompt(turn, length, key):
     assert result == reference(obj)
     assert obj.printed == [result]
     assert lines == before
+
+
+def test_steering_enabled_key_info_rides_ephemeral_tail(monkeypatch):
+    # With the steering card on, key_info is delivered by the Ephemeral tail,
+    # so the anchor prompt must not duplicate it inline.
+    monkeypatch.setenv('GA_STEERING_CARD', '1')
+    obj = handler(1, ['[USER] x'], 'SECRET-KEY-INFO', verbose=True)
+    result = METHODS['_get_anchor_prompt'](obj)
+    assert 'SECRET-KEY-INFO' not in result and '<key_info>' not in result
 
 
 def test_skip_does_not_access_state():

@@ -978,7 +978,22 @@ class GenericAgentHandler(BaseHandler):
     def do_update_working_checkpoint(self, args, response):
         '''为整个任务设定后续需要临时记忆的重点。'''
         key_info = args.get("key_info", "")
-        if "key_info" in args: self.working['key_info'] = key_info
+        if "key_info" in args:
+            try:  # [LOCAL PATCH steering-card] hard cap + yellow-light on key_info
+                import steering_card as _sc
+                _KI_MAX, _KI_YELLOW = _sc.KEY_INFO_HARD_LIMIT, _sc.KEY_INFO_YELLOW_LIGHT
+            except Exception:
+                _sc = None; _KI_MAX, _KI_YELLOW = 2048, 1536
+            if len(key_info) > _KI_MAX:
+                yield f"[Error] key_info rejected: {len(key_info)} chars > {_KI_MAX} limit; previous checkpoint kept. Condense and retry.\n"
+                return StepOutcome({"status": "error", "result": f"key_info too long: {len(key_info)} > {_KI_MAX}; previous checkpoint kept"},
+                                   next_prompt=self._get_anchor_prompt(skip=args.get('_index', 0) > 0))
+            self.working['key_info'] = key_info
+            if len(key_info) >= _KI_YELLOW:
+                yield f"[Warn] key_info is {len(key_info)}/{_KI_MAX} chars (yellow-light >= {_KI_YELLOW}): merge or drop stale entries before adding more.\n"
+            if _sc is not None:
+                try: _sc.set_key_info(self.parent.llmclient.backend, key_info)
+                except Exception: pass
         self.working['passed_sessions'] = 0
         yield f"[Info] Updated key_info.\n"
         next_prompt = self._get_anchor_prompt(skip=args.get('_index', 0) > 0)
@@ -1071,8 +1086,13 @@ class GenericAgentHandler(BaseHandler):
         self._task_context_enabled = bool(enabled)
 
     def _task_state_snapshot(self):
+        _w = dict(self.working)
+        try:  # [LOCAL PATCH steering-card] key_info rides the Ephemeral tail; keep it out of the snapshot to avoid double delivery
+            import steering_card as _sc
+            if _sc.enabled(): _w.pop('key_info', None)
+        except Exception: pass
         return dict(project=os.path.abspath(getattr(self.parent, 'task_dir', None) or self.cwd),
-                    current_turn=self.current_turn, working=dict(self.working),
+                    current_turn=self.current_turn, working=_w,
                     recent_history=list(self.history_info[-30:]),
                     earlier_context=self._fold_earlier(self.history_info[:-30]))
 
@@ -1122,7 +1142,10 @@ class GenericAgentHandler(BaseHandler):
             history = f'<history>\n{joined_history}\n</history>'
         prompt = f"\n### [WORKING MEMORY]\n{earlier}{history}"
         prompt += f"\nCurrent turn: {self.current_turn}\n"
-        if self.working.get('key_info'): prompt += f"\n<key_info>{self.working.get('key_info')}</key_info>"
+        try:  # [LOCAL PATCH steering-card] key_info rides the Ephemeral tail when enabled; anchor appends it only as fallback
+            import steering_card as _sc; _ki_in_tail = _sc.enabled()
+        except Exception: _ki_in_tail = False
+        if self.working.get('key_info') and not _ki_in_tail: prompt += f"\n<key_info>{self.working.get('key_info')}</key_info>"
         if getattr(self.parent, 'verbose', False): self.print(prompt)
         return prompt
     
