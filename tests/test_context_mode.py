@@ -362,3 +362,189 @@ def test_cli_index_search_and_resume_roundtrip(tmp_path):
     r = subprocess.run(cli + ["resume", "--session", "s"], capture_output=True, text=True, encoding="utf-8")
     assert r.returncode == 0, r.stderr
     assert "cli-note-marker" in r.stdout
+
+
+# ---------------------------------------------------------------- retention
+
+def _add_aged(store, label, text, age_seconds, *, now, session=None):
+    res = index_text(store, text, label=label, session=session)
+    store.conn.execute("UPDATE sources SET created_at=? WHERE label=?", (now - age_seconds, label))
+    store.conn.commit()
+    return res
+
+
+def _labels(store):
+    return {r[0] for r in store.list_sources(limit=1000)}
+
+
+def _assert_chunks_consistent(store):
+    """chunks_fts / chunks_tri must have no orphan rows and match sources.chunks."""
+    fts = dict(store.conn.execute("SELECT source_id, COUNT(*) FROM chunks_fts GROUP BY source_id").fetchall())
+    tri = dict(store.conn.execute("SELECT source_id, COUNT(*) FROM chunks_tri GROUP BY source_id").fetchall())
+    rows = store.conn.execute("SELECT id, chunks FROM sources").fetchall()
+    assert fts == tri
+    assert {r[0]: fts.get(r[0], 0) for r in rows} == {r[0]: r[1] for r in rows}
+    assert store.stats()["chunks"] == sum(fts.values())
+
+
+def test_retention_age_eviction_keeps_recent_and_counts_consistent(store):
+    now = 1_800_000_000.0
+    old_a = _add_aged(store, "old-a", ("alpha " * 300 + "\n\n") * 4, 30 * 86400, now=now)
+    old_b = _add_aged(store, "old-b", "beta " * 50, 20 * 86400, now=now)
+    _add_aged(store, "new-c", "gamma " * 50, 2 * 86400, now=now)
+    store.conn.execute(
+        "INSERT INTO journal(session,ts,kind,text) VALUES('s',?,'note','old-journal')",
+        (now - 30 * 86400,))
+    store.conn.execute(
+        "INSERT INTO journal(session,ts,kind,text) VALUES('s',?,'note','new-journal')",
+        (now - 60,))
+    store.conn.commit()
+
+    res = store.run_retention(now=now, max_age_days=14, max_db_mb=0, keep_min=60, vacuum=False)
+    assert res["dry_run"] is False
+    assert res["age_evicted"]["sources"] == 2
+    assert res["age_evicted"]["chunks"] == old_a["chunks"] + old_b["chunks"]
+    assert res["size_evicted"]["sources"] == 0
+    assert _labels(store) == {"new-c"}
+    assert res["journal_removed"] == 1
+    assert [r[0] for r in store.conn.execute("SELECT text FROM journal").fetchall()] == ["new-journal"]
+    _assert_chunks_consistent(store)
+    # removed content is no longer searchable
+    assert store.search_terms(["alpha"], labels=["old-a"]) == []
+
+
+def test_retention_size_eviction_is_oldest_first(store):
+    now = 2_000_000_000.0
+    body = "delta " * 400  # identical byte size per source -> deterministic ranking
+    for i, age in enumerate([40 * 86400, 30 * 86400, 20 * 86400, 10 * 86400]):
+        _add_aged(store, f"s{i}", body, age, now=now)
+    live = store._size_info()["live_bytes"]
+    assert live > 0
+    cap_bytes = live * 0.6
+    res = store.run_retention(now=now, max_age_days=0, max_db_mb=cap_bytes / (1024 * 1024),
+                              keep_min=60, vacuum=False)
+    assert res["age_evicted"]["sources"] == 0
+    assert res["size_evicted"]["sources"] == 2
+    assert _labels(store) == {"s2", "s3"}  # the two oldest were evicted
+    assert res["after"]["live_bytes"] < live
+    _assert_chunks_consistent(store)
+
+
+def test_retention_safety_floor_and_protect_session(store):
+    now = 2_000_000_000.0
+    _add_aged(store, "very-old", "x " * 40, 10 * 86400, now=now)
+    _add_aged(store, "recent", "y " * 40, 30 * 60, now=now)  # inside keep_min floor
+    _add_aged(store, "cur-sess", "z " * 40, 10 * 86400, now=now, session="cur")
+
+    res = store.run_retention(now=now, max_age_days=7, max_db_mb=0, keep_min=60,
+                              protect_session="cur", vacuum=False)
+    assert res["age_evicted"]["sources"] == 1
+    assert res["protected_recent"] == 1
+    assert res["protected_session"] == 1
+    assert _labels(store) == {"recent", "cur-sess"}
+
+    # The size rule must respect the same floor/session protection: with an absurdly
+    # small cap it still evicts nothing because the only survivors are protected.
+    res2 = store.run_retention(now=now, max_age_days=0, max_db_mb=0.000001,
+                               keep_min=60, protect_session="cur", vacuum=False)
+    assert res2["size_evicted"]["sources"] == 0
+    assert _labels(store) == {"recent", "cur-sess"}
+
+
+def test_retention_disabled_flags_and_env_overrides(store, monkeypatch):
+    now = 2_000_000_000.0
+    _add_aged(store, "old", "x " * 40, 100 * 86400, now=now)
+
+    res = store.run_retention(now=now, max_age_days=0, max_db_mb=0, vacuum=False)
+    assert res["age_evicted"]["sources"] == 0
+    assert res["size_evicted"]["sources"] == 0
+    assert res["after"]["sources"] == 1
+
+    from plugins.context_mode.store import retention_config
+
+    monkeypatch.setenv("GA_CTX_RETENTION_DAYS", "0")
+    monkeypatch.setenv("GA_CTX_RETENTION_MAX_MB", "0")
+    monkeypatch.setenv("GA_CTX_RETENTION_INTERVAL_S", "0")
+    cfg = retention_config()
+    assert cfg["max_age_days"] == 0 and cfg["max_db_mb"] == 0 and cfg["interval_s"] == 0
+    assert store.retention_due(now=now) is False
+
+    monkeypatch.setenv("GA_CTX_RETENTION_DAYS", "1")
+    assert retention_config()["max_age_days"] == 1
+    assert store.retention_due(now=now) is True
+
+    monkeypatch.setenv("GA_CTX_RETENTION_DAYS", "14")
+    assert store.retention_due(now=now) is True  # 100-day-old source is past cutoff
+
+
+def test_retention_dry_run_idempotent_and_vacuum_reclaims(store):
+    now = 2_000_000_000.0
+    ages = [30, 29, 13, 12, 11, 10]
+    big = ("omega " * 2000 + "\n\n") * 2  # ~24KB each -> real pages to reclaim
+    for i, age in enumerate(ages):
+        _add_aged(store, f"d{i}", big, age * 86400, now=now)
+
+    before = store.stats()
+    dry = store.run_retention(now=now, max_age_days=14, max_db_mb=0, keep_min=60,
+                              dry_run=True, vacuum=True)
+    assert dry["dry_run"] is True
+    assert dry["age_evicted"]["sources"] == 2
+    assert dry["after"]["sources"] == 4 and dry["after"]["estimated"] is True
+    assert store.stats() == before  # dry run changed nothing
+    assert _labels(store) == {f"d{i}" for i in range(6)}
+
+    real = store.run_retention(now=now, max_age_days=14, max_db_mb=0, keep_min=60, vacuum=False)
+    assert real["age_evicted"]["sources"] == 2
+    assert _labels(store) == {"d2", "d3", "d4", "d5"}
+    _assert_chunks_consistent(store)
+
+    again = store.run_retention(now=now, max_age_days=14, max_db_mb=0, keep_min=60, vacuum=False)
+    assert again["age_evicted"]["sources"] == 0 and again["size_evicted"]["sources"] == 0
+    assert again["after"]["sources"] == 4
+
+    size_before = store._size_info()
+    total_before = size_before["file_bytes"] + size_before["wal_bytes"]
+    final = store.run_retention(now=now, max_age_days=1, max_db_mb=0, keep_min=60,
+                                vacuum=True, vacuum_min_bytes=0, vacuum_min_ratio=0.0)
+    assert final["age_evicted"]["sources"] == 4
+    assert final["after"]["sources"] == 0
+    assert final["vacuum"]["performed"] is True
+    assert final["vacuum"]["total_bytes_after"] < total_before
+    assert final["after"]["file_bytes"] + final["after"]["wal_bytes"] < total_before
+    _assert_chunks_consistent(store)
+
+
+def test_cli_prune_dry_run_and_apply(tmp_path):
+    import time
+
+    db = str(tmp_path / "prune.db")
+    s = Store(db)
+    try:
+        now = time.time()
+        _add_aged(s, "old", "alpha " * 60, 30 * 86400, now=now)
+        _add_aged(s, "new", "beta " * 60, 60, now=now)
+    finally:
+        s.close()
+    cli = [sys.executable, str(ROOT / "plugins" / "context_mode" / "cli.py"), "--db", db]
+    r = subprocess.run(cli + ["prune", "--dry-run", "--days", "7", "--max-mb", "0",
+                              "--keep-min", "60"],
+                       capture_output=True, text=True, encoding="utf-8")
+    assert r.returncode == 0, r.stderr
+    out = json.loads(r.stdout)
+    assert out["dry_run"] is True and out["age_evicted"]["sources"] == 1
+    s2 = Store(db)
+    try:
+        assert _labels(s2) == {"old", "new"}  # dry run left the DB untouched
+    finally:
+        s2.close()
+    r = subprocess.run(cli + ["prune", "--days", "7", "--max-mb", "0", "--keep-min", "60",
+                              "--no-vacuum"],
+                       capture_output=True, text=True, encoding="utf-8")
+    assert r.returncode == 0, r.stderr
+    out = json.loads(r.stdout)
+    assert out["dry_run"] is False and out["age_evicted"]["sources"] == 1
+    s3 = Store(db)
+    try:
+        assert _labels(s3) == {"new"}
+    finally:
+        s3.close()

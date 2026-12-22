@@ -22,6 +22,7 @@ import os
 import re
 import sys
 import threading
+import time
 
 _GA_ROOT = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_DB_PATH = os.path.join(_GA_ROOT, ".context_mode_ga", "context.db")
@@ -78,6 +79,62 @@ def get_store(db_path: str | None = None):
         Store = _mods()[4]
         st = stores[path] = Store(path)
     return st
+
+
+# --------------------------------------------------------------------------- #
+# retention 自动清理（时间 + 容量上限；后台线程执行，绝不阻塞热路径）
+# --------------------------------------------------------------------------- #
+_RETENTION_LAST: dict[str, float] = {}
+
+
+def maybe_schedule_retention(db_path: str | None = None, session: str | None = None) -> bool:
+    """非阻塞自动清理调度（仅写路径调用；resume_block 等热路径不碰）。
+
+    - 至多每 GA_CTX_RETENTION_INTERVAL_S 秒/进程/db 触发一次（0 = 关闭自动清理）
+    - 同步只做 O(1)/索引级阈值探测（Store.retention_due）；真正的删除 + VACUUM 在
+      daemon 线程里用独立连接执行
+    - 任何异常静默返回 False（fail-soft，不影响工具结果）
+    返回 True 表示本轮已排入后台线程。
+    """
+    try:
+        from plugins.context_mode.store import retention_config
+        cfg = retention_config()
+        if cfg["interval_s"] <= 0:
+            return False
+        if cfg["max_age_days"] <= 0 and cfg["max_db_mb"] <= 0:
+            return False
+        path = db_path or os.environ.get("CTX_MODE_DB") or DEFAULT_DB_PATH
+        if path == ":memory:":
+            return False
+        now = time.time()
+        if now - _RETENTION_LAST.get(path, 0.0) < cfg["interval_s"]:
+            return False
+        store = get_store(db_path)
+        if not store.retention_due(now=now, cfg=cfg):
+            _RETENTION_LAST[path] = now  # 记住这次廉价阴性探测，避免每次写都查
+            return False
+        _RETENTION_LAST[path] = now
+        protect = session or None
+
+        def _worker():
+            st = None
+            try:
+                Store = _mods()[4]
+                st = Store(path)
+                st.run_retention(protect_session=protect)
+            except Exception:
+                pass
+            finally:
+                try:
+                    if st is not None:
+                        st.close()
+                except Exception:
+                    pass
+
+        threading.Thread(target=_worker, name="ctx-retention", daemon=True).start()
+        return True
+    except Exception:
+        return False
 
 
 # --------------------------------------------------------------------------- #
@@ -272,6 +329,10 @@ def _externalize(tool_name: str, datastr: str, question: str, session: str, db_p
     try:
         engine.journal_add(store, f"tool_result {tool_name} -> source=\"{label}\" bytes={n_in} chunks={chunks}",
                            kind="tool_result", session=session)
+    except Exception:
+        pass
+    try:
+        maybe_schedule_retention(db_path, session)
     except Exception:
         pass
     return out

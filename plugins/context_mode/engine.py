@@ -261,6 +261,16 @@ def purge(store: Store) -> dict:
     return store.purge()
 
 
+def prune(store: Store, **kwargs) -> dict:
+    """Automatic time-and-size based retention (see Store.run_retention).
+
+    Accepts now / max_age_days / max_db_mb / keep_min / protect_session /
+    dry_run / vacuum / vacuum_min_bytes / vacuum_min_ratio. Unspecified
+    thresholds come from env (GA_CTX_RETENTION_*), 0 = rule disabled.
+    """
+    return store.run_retention(**kwargs)
+
+
 def ingest_dir(store: Store, directory: str, pattern: str = "*.log",
                kind: str = "ga-output", session: str | None = None) -> list[dict]:
     """Index archived GA outputs (.ga-output/*.log) so old runs stay searchable."""

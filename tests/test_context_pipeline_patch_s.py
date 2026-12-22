@@ -218,3 +218,51 @@ def test_search_get_store_failure_returns_error_not_crash(monkeypatch, exc):
     out = cp.search(["anything"], db_path="C:/nope/ctx.db")
     assert "error" in out.lower()
     assert type(exc).__name__ in out
+
+
+# ---------------------------------------------------------------- retention scheduler
+
+def test_retention_scheduler_background_throttle_and_fail_soft(tmp_path, monkeypatch):
+    import time
+
+    db = str(tmp_path / "ret.db")
+    env = cp.shape_tool_result("code_run", _big_log(), question="分析日志",
+                               session="ga-old-session", db_path=db)
+    assert env.startswith(cp.ENVELOPE_MARK)
+    store = cp.get_store(db)
+    assert store.count_sources() == 1
+    store.conn.execute("UPDATE sources SET created_at=?", (time.time() - 30 * 86400,))
+    store.conn.commit()
+
+    monkeypatch.setenv("GA_CTX_RETENTION_DAYS", "7")
+    monkeypatch.setenv("GA_CTX_RETENTION_MAX_MB", "0")
+    monkeypatch.setenv("GA_CTX_RETENTION_KEEP_MIN", "60")
+    monkeypatch.setenv("GA_CTX_RETENTION_INTERVAL_S", "3600")
+    cp._RETENTION_LAST.clear()
+    try:
+        # due -> schedules once in a background thread; second call within interval is throttled
+        assert cp.maybe_schedule_retention(db, "ga-current-session") is True
+        assert cp.maybe_schedule_retention(db, "ga-current-session") is False
+        deadline = time.time() + 10
+        while time.time() < deadline and cp.get_store(db).count_sources() != 0:
+            time.sleep(0.05)
+        assert cp.get_store(db).count_sources() == 0
+        _assert_no_orphans(cp.get_store(db))
+
+        # env interval 0 disables automatic retention entirely
+        cp._RETENTION_LAST.clear()
+        monkeypatch.setenv("GA_CTX_RETENTION_INTERVAL_S", "0")
+        assert cp.maybe_schedule_retention(db, "x") is False
+
+        # fail-soft: an unusable path must not raise
+        cp._RETENTION_LAST.clear()
+        monkeypatch.setenv("GA_CTX_RETENTION_INTERVAL_S", "3600")
+        assert cp.maybe_schedule_retention(str(tmp_path)) is False
+    finally:
+        cp._RETENTION_LAST.clear()
+
+
+def _assert_no_orphans(store):
+    rows = store.conn.execute("SELECT COUNT(*) FROM chunks_fts").fetchone()[0]
+    src = store.conn.execute("SELECT COUNT(*) FROM sources").fetchone()[0]
+    assert (rows == 0) == (src == 0)

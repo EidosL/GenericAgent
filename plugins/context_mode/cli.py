@@ -71,6 +71,19 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("stats", help="store counters")
     sub.add_parser("purge", help="drop all indexed sources and journal")
 
+    pr = sub.add_parser("prune", help="automatic time-and-size based retention (age + size cap)")
+    pr.add_argument("--dry-run", action="store_true",
+                    help="report what would be removed without changing the DB")
+    pr.add_argument("--days", type=int, default=None,
+                    help="max source age in days (0 disables the age rule)")
+    pr.add_argument("--max-mb", type=int, default=None,
+                    help="live DB size cap in MiB (0 disables the size rule)")
+    pr.add_argument("--keep-min", type=int, default=None,
+                    help="never evict sources younger than N minutes")
+    pr.add_argument("--session", default=None, help="protect this session's sources")
+    pr.add_argument("--vacuum", dest="vacuum", action="store_true", default=None)
+    pr.add_argument("--no-vacuum", dest="vacuum", action="store_false")
+
     i = sub.add_parser("ingest", help="index files of a directory (e.g. GA .ga-output archives)")
     i.add_argument("dir")
     i.add_argument("--pattern", default="*.log")
@@ -111,6 +124,11 @@ def main(argv: list[str] | None = None) -> int:
             _emit(json.dumps(engine.stats(store), ensure_ascii=False, indent=2))
         elif args.cmd == "purge":
             _emit(json.dumps(engine.purge(store)))
+        elif args.cmd == "prune":
+            res = engine.prune(store, max_age_days=args.days, max_db_mb=args.max_mb,
+                               keep_min=args.keep_min, protect_session=args.session,
+                               dry_run=args.dry_run, vacuum=args.vacuum)
+            _emit(json.dumps(res, ensure_ascii=False, indent=2))
         elif args.cmd == "ingest":
             res = engine.ingest_dir(store, args.dir, pattern=args.pattern, kind=args.kind)
             _emit(json.dumps({"files": len(res), "changed": sum(1 for r in res if not r.get("unchanged")),
