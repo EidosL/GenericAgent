@@ -1113,19 +1113,55 @@ var __ga = (function () {
     "Input.dispatchMouseEvent": 1,
     "Input.insertText": 1,
     "Input.dispatchKeyEvent": 1,
-    "Page.captureScreenshot": 1
+    "Page.captureScreenshot": 1,
+    "DOM.getDocument": 1,
+    "DOM.querySelector": 1,
+    "DOM.setFileInputFiles": 1
   };
+  /* name -> [key, code, vk, text, shiftText] */
   var KEY_DEFS = {
-    Enter: ["Enter", "Enter", 13, "\r"],
-    Tab: ["Tab", "Tab", 9, null],
-    Escape: ["Escape", "Escape", 27, null],
-    Backspace: ["Backspace", "Backspace", 8, null],
-    Delete: ["Delete", "Delete", 46, null],
-    ArrowUp: ["ArrowUp", "ArrowUp", 38, null],
-    ArrowDown: ["ArrowDown", "ArrowDown", 40, null],
-    ArrowLeft: ["ArrowLeft", "ArrowLeft", 37, null],
-    ArrowRight: ["ArrowRight", "ArrowRight", 39, null],
-    Space: [" ", "Space", 32, " "]
+    Enter: ["Enter", "Enter", 13, "\r", null],
+    Tab: ["Tab", "Tab", 9, null, null],
+    Escape: ["Escape", "Escape", 27, null, null],
+    Backspace: ["Backspace", "Backspace", 8, null, null],
+    Delete: ["Delete", "Delete", 46, null, null],
+    Insert: ["Insert", "Insert", 45, null, null],
+    ArrowUp: ["ArrowUp", "ArrowUp", 38, null, null],
+    ArrowDown: ["ArrowDown", "ArrowDown", 40, null, null],
+    ArrowLeft: ["ArrowLeft", "ArrowLeft", 37, null, null],
+    ArrowRight: ["ArrowRight", "ArrowRight", 39, null, null],
+    Space: [" ", "Space", 32, " ", " "],
+    Home: ["Home", "Home", 36, null, null],
+    End: ["End", "End", 35, null, null],
+    PageUp: ["PageUp", "PageUp", 33, null, null],
+    PageDown: ["PageDown", "PageDown", 34, null, null],
+    Shift: ["Shift", "ShiftLeft", 16, null, null],
+    Control: ["Control", "ControlLeft", 17, null, null],
+    Alt: ["Alt", "AltLeft", 18, null, null],
+    Meta: ["Meta", "MetaLeft", 91, null, null],
+    F1: ["F1", "F1", 112, null, null],
+    F2: ["F2", "F2", 113, null, null],
+    F3: ["F3", "F3", 114, null, null],
+    F4: ["F4", "F4", 115, null, null],
+    F5: ["F5", "F5", 116, null, null],
+    F6: ["F6", "F6", 117, null, null],
+    F7: ["F7", "F7", 118, null, null],
+    F8: ["F8", "F8", 119, null, null],
+    F9: ["F9", "F9", 120, null, null],
+    F10: ["F10", "F10", 121, null, null],
+    F11: ["F11", "F11", 122, null, null],
+    F12: ["F12", "F12", 123, null, null],
+    Plus: ["+", "Equal", 187, "+", "+"],
+    Minus: ["-", "Minus", 189, "-", "_"],
+    Comma: [",", "Comma", 188, ",", "<"],
+    Period: [".", "Period", 190, ".", ">"],
+    Slash: ["/", "Slash", 191, "/", "?"],
+    Semicolon: [";", "Semicolon", 186, ";", ":"],
+    Quote: ["'", "Quote", 222, "'", "\""],
+    Backtick: ["`", "Backquote", 192, "`", "~"],
+    BracketLeft: ["[", "BracketLeft", 219, "[", "{"],
+    BracketRight: ["]", "BracketRight", 221, "]", "}"],
+    Backslash: ["\\", "Backslash", 220, "\\", "|"]
   };
 
   /* ===== action auto-wait defaults ===== */
@@ -1188,6 +1224,115 @@ var __ga = (function () {
   function _composedContains(ancestor, node) {
     return ancestor === node || isComposedDescendant(ancestor, node);
   }
+  /* ===== same-origin iframe helpers ===== */
+  function _isFrameEl(el) {
+    var t = _tagOf(el);
+    return t === "IFRAME" || t === "FRAME";
+  }
+  function _docOf(el) {
+    var d = null;
+    try { d = (el && el.ownerDocument) ? el.ownerDocument : null; } catch (_) { d = null; }
+    return d || ((typeof document !== "undefined") ? document : null);
+  }
+  function _winOf(el) {
+    var d = _docOf(el);
+    var w = null;
+    try { w = d && d.defaultView; } catch (_) { w = null; }
+    return w || ((typeof window !== "undefined") ? window : null);
+  }
+  function _frameInfo(iframeEl) {
+    try {
+      var d = iframeEl.contentDocument;
+      if (d && d.documentElement) return { kind: "same", doc: d, win: d.defaultView || iframeEl.contentWindow || null };
+      if (!d) {
+        var w = iframeEl.contentWindow;
+        if (w) {
+          try {
+            if (w.document && w.document.documentElement) return { kind: "same", doc: w.document, win: w };
+          } catch (_) {}
+        }
+      }
+    } catch (_) {}
+    return { kind: "cross" };
+  }
+  function _frameChain(el) {
+    var els = [];
+    var offX = 0, offY = 0;
+    var doc = _docOf(el);
+    var topDoc = (typeof document !== "undefined") ? document : null;
+    var guard = 0;
+    while (doc && doc !== topDoc && guard++ < 16) {
+      var w = null;
+      try { w = doc.defaultView; } catch (_) { w = null; }
+      var fe = w && w.frameElement;
+      if (!fe) break;
+      els.push(fe);
+      try {
+        var r = fe.getBoundingClientRect();
+        if (r) { offX += Number(r.left) + (Number(fe.clientLeft) || 0); offY += Number(r.top) + (Number(fe.clientTop) || 0); }
+      } catch (_) {}
+      doc = _docOf(fe);
+    }
+    return { els: els, offX: offX, offY: offY };
+  }
+  function _frameLabel(iframeEl) {
+    var t = "";
+    try {
+      if (iframeEl.getAttribute) {
+        t = iframeEl.getAttribute("title") || iframeEl.getAttribute("aria-label") || iframeEl.getAttribute("name") || iframeEl.getAttribute("id") || "";
+      }
+    } catch (_) { t = ""; }
+    t = _collapseWs(t);
+    return t || "iframe";
+  }
+  function _frameSrc(iframeEl) {
+    var s = "";
+    try { if (iframeEl.getAttribute) s = iframeEl.getAttribute("src") || ""; } catch (_) { s = ""; }
+    if (!s && iframeEl && iframeEl.srcdoc != null) s = "srcdoc";
+    return String(s || "");
+  }
+  function _frameNode(iframeEl, forceAbsorb) {
+    if (!iframeEl || _isHidden(iframeEl)) return null;
+    var label = _frameLabel(iframeEl);
+    var src = _frameSrc(iframeEl);
+    var attrs = [];
+    if (src) attrs.push("src=" + _quote(_truncate(src, 120)));
+    var info = _frameInfo(iframeEl);
+    if (info.kind === "cross") {
+      attrs.push("cross-origin");
+      return { kind: "iframe", name: label, attrs: attrs, children: [],
+               el: { __gaCrossOrigin: true, _frameEl: iframeEl, isConnected: true }, _dom: iframeEl };
+    }
+    attrs.push("same-origin");
+    var kids = [];
+    try {
+      var doc = info.doc;
+      var body = doc.body || doc.documentElement;
+      if (body) kids = _snapCollect(body, !!forceAbsorb, !!forceAbsorb);
+    } catch (_) { kids = []; }
+    return { kind: "iframe", name: label, attrs: attrs, children: kids, el: null, _dom: iframeEl };
+  }
+  function _countCrossOriginFrames() {
+    var n = 0;
+    var seen = [];
+    var roots = [document];
+    var guard = 0;
+    while (roots.length && guard++ < 64) {
+      var root = roots.shift();
+      if (!root || seen.indexOf(root) >= 0) continue;
+      seen.push(root);
+      var frames = [];
+      try { frames = root.querySelectorAll("iframe, frame") || []; } catch (_) { frames = []; }
+      for (var i = 0; i < frames.length; i++) {
+        var fe = frames[i];
+        if (!_isFrameEl(fe)) continue;
+        var info = _frameInfo(fe);
+        if (info.kind === "cross") n++;
+        else roots.push(info.doc);
+      }
+    }
+    return n;
+  }
   function queryAllComposed(selector) {
     var out = [];
     var seen = [];
@@ -1210,6 +1355,16 @@ var __ga = (function () {
       for (var j = 0; j < hosts.length; j++) {
         if (hosts[j] && hosts[j].shadowRoot && roots.indexOf(hosts[j].shadowRoot) < 0) {
           roots.push(hosts[j].shadowRoot);
+        }
+      }
+      var frames;
+      try { frames = root.querySelectorAll("iframe, frame"); } catch (_) { frames = []; }
+      for (var f = 0; f < frames.length; f++) {
+        var fe = frames[f];
+        if (!fe || !_isFrameEl(fe)) continue;
+        var fi = _frameInfo(fe);
+        if (fi.kind === "same" && roots.indexOf(fi.doc) < 0 && seen.indexOf(fi.doc) < 0) {
+          roots.push(fi.doc);
         }
       }
     }
@@ -1254,6 +1409,13 @@ var __ga = (function () {
       throw gaError(msg, "transient", "ref_unknown");
     }
     var el = map[refId];
+    if (el && el.__gaCrossOrigin) {
+      var csrc = "";
+      try { csrc = _frameSrc(el._frameEl); } catch (_) {}
+      throw gaError("ref @" + refId + " points to a cross-origin iframe" + (csrc ? " (" + csrc + ")" : "") +
+                    ": same-origin access is not possible; use snapshot to inspect the top document only",
+                    "permanent", "cross_origin_iframe");
+    }
     if (!el || !el.isConnected) {
       throw gaError("stale ref: " + refId + " (snapshot v" + _refs.version +
                     " no longer valid; re-run __ga.snapshot())", "transient", "ref_detached");
@@ -1392,8 +1554,9 @@ var __ga = (function () {
     if (!_isElement(label) || _tagOf(label) !== "LABEL") return null;
     if (label.control) return label.control;
     var forId = label.getAttribute ? label.getAttribute("for") : null;
-    if (forId && document.getElementById) {
-      var c = document.getElementById(forId);
+    var ldoc = _docOf(label);
+    if (forId && ldoc && ldoc.getElementById) {
+      var c = ldoc.getElementById(forId);
       if (c) return c;
     }
     var stack = composedChildren(label);
@@ -1443,8 +1606,8 @@ var __ga = (function () {
     }
     return assigned.length ? assigned[0] : null;
   }
-  function hitElementAtPoint(x, y) {
-    var roots = [document];
+  function _hitInDoc(doc, x, y, depth) {
+    var roots = [doc];
     var guard = 0;
     var top = null;
     while (roots.length && guard++ < 64) {
@@ -1464,11 +1627,31 @@ var __ga = (function () {
       break;
     }
     if (top && _isSlot(top)) top = _resolveSlotHit(top, x, y) || top;
+    if (top && depth < 8 && _isFrameEl(top)) {
+      var fi = _frameInfo(top);
+      if (fi.kind === "same") {
+        var r = null;
+        try { r = top.getBoundingClientRect(); } catch (_) { r = null; }
+        if (r) {
+          var lx = x - (Number(r.left) + (Number(top.clientLeft) || 0));
+          var ly = y - (Number(r.top) + (Number(top.clientTop) || 0));
+          var inner = _hitInDoc(fi.doc, lx, ly, depth + 1);
+          if (inner) return inner;
+        }
+      }
+    }
     return top;
+  }
+  function hitElementAtPoint(x, y) {
+    return _hitInDoc(document, x, y, 0);
   }
   function _isHitAllowed(target, hit) {
     if (!hit) return false;
     if (hit === target) return true;
+    var tchain = _frameChain(target);
+    for (var fi = 0; fi < tchain.els.length; fi++) {
+      if (tchain.els[fi] === hit) return true;
+    }
     if (isComposedDescendant(target, hit)) return true;
     if (isComposedDescendant(hit, target) && _isInteractive(hit)) return true;
     var node = hit;
@@ -1482,9 +1665,10 @@ var __ga = (function () {
     }
     return false;
   }
-  function _clipToViewport(r) {
-    var vw = Number(window.innerWidth) || 0;
-    var vh = Number(window.innerHeight) || 0;
+  function _clipToViewport(r, win) {
+    win = win || ((typeof window !== "undefined") ? window : null);
+    var vw = Number(win && win.innerWidth) || 0;
+    var vh = Number(win && win.innerHeight) || 0;
     var rRight = (r.right != null) ? r.right : r.left + r.width;
     var rBottom = (r.bottom != null) ? r.bottom : r.top + r.height;
     var l = Math.max(0, r.left);
@@ -1525,7 +1709,9 @@ var __ga = (function () {
   function _isHidden(el) {
     if (!_isElement(el)) return false;
     if (el.hidden) return true;
-    var cs = window.getComputedStyle ? getComputedStyle(el) : null;
+    var hw = _winOf(el);
+    var cs = null;
+    try { cs = (hw && hw.getComputedStyle) ? hw.getComputedStyle(el) : ((typeof getComputedStyle === "function") ? getComputedStyle(el) : null); } catch (_) { cs = null; }
     if (cs && (cs.display === "none" || cs.visibility === "hidden" || cs.visibility === "collapse")) return true;
     return false;
   }
@@ -1537,8 +1723,9 @@ var __ga = (function () {
     if (lb) {
       var parts = [];
       var ids = String(lb).split(/\s+/);
+      var adoc = _docOf(el);
       for (var i = 0; i < ids.length; i++) {
-        var n = document.getElementById ? document.getElementById(ids[i]) : null;
+        var n = (adoc && adoc.getElementById) ? adoc.getElementById(ids[i]) : null;
         if (n) parts.push(_collapseWs(n.innerText || n.textContent || ""));
       }
       var joined = _collapseWs(parts.join(" "));
@@ -1645,6 +1832,11 @@ var __ga = (function () {
     for (var i = 0; i < kids.length; i++) {
       var k = kids[i];
       if (!k) continue;
+      if (k.nodeType === 1 && _isFrameEl(k)) {
+        var fn = _frameNode(k, forceAbsorb);
+        if (fn) out.push(fn);
+        continue;
+      }
       if (k.nodeType === 3) {
         if (absorbText) continue;
         var raw = (k.nodeValue != null ? k.nodeValue : k.textContent);
@@ -1664,9 +1856,18 @@ var __ga = (function () {
     var r;
     try { r = el.getBoundingClientRect(); } catch (_) { return false; }
     if (!r) return false;
-    var vw = (typeof window !== "undefined" && window.innerWidth) || 0;
-    var vh = (typeof window !== "undefined" && window.innerHeight) || 0;
-    return r.width > 0 && r.height > 0 && r.bottom > 0 && r.right > 0 && r.top < vh && r.left < vw;
+    var w = _winOf(el) || window;
+    var vw = (typeof w.innerWidth === "number" && w.innerWidth) || 0;
+    var vh = (typeof w.innerHeight === "number" && w.innerHeight) || 0;
+    if (!(r.width > 0 && r.height > 0 && r.bottom > 0 && r.right > 0 && r.top < vh && r.left < vw)) return false;
+    var ch = _frameChain(el);
+    if (ch.els.length) {
+      var tw = (typeof window !== "undefined" && window.innerWidth) || 0;
+      var th = (typeof window !== "undefined" && window.innerHeight) || 0;
+      var tx = r.left + ch.offX, ty = r.top + ch.offY;
+      if (!(tx < tw && ty < th && tx + r.width > 0 && ty + r.height > 0)) return false;
+    }
+    return true;
   }
   function _snapFilterViewport(nodes) {
     var out = [];
@@ -1688,6 +1889,22 @@ var __ga = (function () {
     }
     return total;
   }
+  function _snapshotFrameStats(nodes) {
+    var s = { sameOrigin: 0, crossOrigin: 0 };
+    function walk(arr) {
+      for (var i = 0; i < arr.length; i++) {
+        var n = arr[i];
+        if (n.kind === "iframe") {
+          var a = n.attrs || [];
+          if (a.indexOf("cross-origin") >= 0) s.crossOrigin += 1;
+          else if (a.indexOf("same-origin") >= 0) s.sameOrigin += 1;
+        }
+        if (n.children && n.children.length) walk(n.children);
+      }
+    }
+    walk(nodes || []);
+    return s;
+  }
   function _snapResolveScope(scope) {
     if (scope === "page") {
       var body = document.body || document.documentElement;
@@ -1708,7 +1925,13 @@ var __ga = (function () {
     if (hits.length > 1) {
       throw gaError("scope selector matched " + hits.length + " elements; use a more specific selector", "permanent");
     }
-    return { mode: "element", el: hits[0], label: scope };
+    var scEl = hits[0];
+    if (_isFrameEl(scEl) && _frameInfo(scEl).kind === "cross") {
+      var ssrc = _frameSrc(scEl);
+      throw gaError("scope " + scope + " is a cross-origin iframe" + (ssrc ? " (" + ssrc + ")" : "") +
+                    ": same-origin access is not possible", "permanent", "cross_origin_iframe");
+    }
+    return { mode: "element", el: scEl, label: scope };
   }
   function _snapCompress(nodes) {
     var out = [];
@@ -1807,9 +2030,17 @@ var __ga = (function () {
     var forceAbsorb = !includeText;
     var raw;
     if (scopeInfo.mode === "element") {
-      var sn = _snapElemNode(scopeInfo.el, forceAbsorb);
-      if (sn && (sn.el || sn.kind !== "container")) raw = [sn];
-      else raw = _snapCollect(scopeInfo.el, forceAbsorb, forceAbsorb);
+      if (_isFrameEl(scopeInfo.el)) {
+        var fsn = _frameNode(scopeInfo.el, forceAbsorb);
+        if (fsn && fsn.el && fsn.el.__gaCrossOrigin) {
+          throw gaError("scope is a cross-origin iframe: same-origin access is not possible", "permanent", "cross_origin_iframe");
+        }
+        raw = fsn ? [fsn] : [];
+      } else {
+        var sn = _snapElemNode(scopeInfo.el, forceAbsorb);
+        if (sn && (sn.el || sn.kind !== "container")) raw = [sn];
+        else raw = _snapCollect(scopeInfo.el, forceAbsorb, forceAbsorb);
+      }
     } else {
       raw = _snapCollect(scopeInfo.el, forceAbsorb, forceAbsorb);
       if (scopeInfo.mode === "viewport") raw = _snapFilterViewport(raw);
@@ -1843,6 +2074,8 @@ var __ga = (function () {
         " nodes, " + text.length + "/" + maxChars +
         " chars. Zoom in with scope=\"<css|@eN>\", raise maxChars (<=50000)/maxNodes (<=1000), or set includeText:false.";
     }
+    var frameStats = _snapshotFrameStats(tree);
+    if (frameStats.sameOrigin || frameStats.crossOrigin) out.frames = frameStats;
     return out;
   }
 
@@ -1906,7 +2139,17 @@ var __ga = (function () {
     if (refId) return _resolveRef(refId);
     var list = queryAllComposed(sel.trim());
     if (list.length !== 1) {
-      throw gaError("selector must match exactly 1 element, matched " + list.length + ": " + sel,
+      var extra = "";
+      if (list.length > 1) {
+        for (var qi = 0; qi < list.length; qi++) {
+          if (_docOf(list[qi]) !== document) { extra = " (matches span the main document and same-origin iframe(s))"; break; }
+        }
+      } else {
+        var nCross = 0;
+        try { nCross = _countCrossOriginFrames(); } catch (_) { nCross = 0; }
+        if (nCross > 0) extra = " (note: " + nCross + " cross-origin iframe(s) are not searchable; see __ga.snapshot() markers)";
+      }
+      throw gaError("selector must match exactly 1 element, matched " + list.length + ": " + sel + extra,
                     list.length > 1 ? "permanent" : "transient");
     }
     return list[0];
@@ -1930,12 +2173,51 @@ var __ga = (function () {
     return false;
   }
 
-  function rectOf(el) {
-    if (!el || !el.getBoundingClientRect) throw gaError("element not found", "transient");
+  function _isEditableKind(el) {
+    if (!el) return false;
+    if (el.isContentEditable) return true;
+    var tag = (el.tagName || "").toUpperCase();
+    if (tag === "TEXTAREA") return true;
+    if (tag === "INPUT") {
+      var t = (el.type || "text").toLowerCase();
+      return ["text", "search", "email", "url", "tel", "password", "number", "date",
+              "datetime-local", "month", "week", "time"].indexOf(t) >= 0;
+    }
+    return false;
+  }
+
+  function _labelOf(el, opts) {
+    if (opts && opts.selector != null) return String(opts.selector);
+    if (el && el.id) return "#" + el.id;
+    var t = _tagOf(el).toLowerCase();
+    return t || "element";
+  }
+
+  /* Shared point preparation for pointer actions (click/hover/check/uncheck/type).
+     opts: { force?, selector?, position?: {x?, y?} }  (position = fractional 0..1 of the clipped rect)
+     - force skips isDisabled + obscuration hit-test, but NOT connectedness / rect checks.
+     - returns {x, y, width, height} (rounded) */
+  function _preparePoint(el, opts) {
+    opts = opts || {};
+    var force = opts.force === true;
+    var label = _labelOf(el, opts);
+    if (!el || typeof el.getBoundingClientRect !== "function") {
+      throw gaError("element not found", "transient");
+    }
+    if (!el.isConnected) {
+      throw gaError("element is not connected to the document: " + label, "transient");
+    }
+    if (!force && isDisabled(el)) {
+      throw gaError("element is disabled: " + label, "transient");
+    }
     try { el.scrollIntoView({ block: "center", inline: "center", behavior: "auto" }); } catch (_) {}
-    var cs = window.getComputedStyle ? getComputedStyle(el) : null;
-    if (cs && (cs.visibility === "hidden" || cs.display === "none")) {
-      throw gaError("element has zero size or is not visible", "transient");
+    if (!force) {
+      var w0 = _winOf(el) || window;
+      var cs = null;
+      try { cs = w0.getComputedStyle ? w0.getComputedStyle(el) : null; } catch (_) { cs = null; }
+      if (cs && (cs.visibility === "hidden" || cs.display === "none")) {
+        throw gaError("element has zero size or is not visible", "transient");
+      }
     }
     var rects = [];
     if (typeof el.getClientRects === "function") {
@@ -1949,22 +2231,50 @@ var __ga = (function () {
       var b = el.getBoundingClientRect();
       if (b && b.width > 0 && b.height > 0) rects.push(b);
     }
-    if (!rects.length) throw gaError("element has zero size or is not visible", "transient");
+    if (!rects.length) {
+      if (force) throw gaError("element has no rect (zero size / detached): " + label, "permanent", "no_rect");
+      throw gaError("element has zero size or is not visible", "transient");
+    }
+    var chain = _frameChain(el);
+    var win0 = _winOf(el) || window;
     var best = null;
     var bestInfo = null;
     for (var j = 0; j < rects.length; j++) {
-      var info = _clipToViewport(rects[j]);
+      var info = _clipToViewport(rects[j], win0);
       if (info.area > 0 && (!bestInfo || info.area > bestInfo.area)) { best = rects[j]; bestInfo = info; }
     }
-    if (!best) throw gaError("element center is outside the viewport", "transient");
-    var x = bestInfo.left + bestInfo.width / 2;
-    var y = bestInfo.top + bestInfo.height / 2;
-    var hit = hitElementAtPoint(x, y);
-    if (!_isHitAllowed(el, hit)) {
-      throw gaError("element is obscured at center (" + Math.round(x) + "," + Math.round(y) + ") by " +
-                    describeHitTarget(hit) + " intercepts pointer events", "transient");
+    if (!best) {
+      if (force) throw gaError("element has no rect inside the viewport: " + label, "permanent", "no_rect");
+      throw gaError("element center is outside the viewport", "transient");
     }
-    return { x: Math.round(x), y: Math.round(y), width: Math.round(best.width), height: Math.round(best.height) };
+    var px = 0.5, py = 0.5;
+    if (opts.position && typeof opts.position === "object") {
+      var vx = Number(opts.position.x); if (isFinite(vx)) px = Math.min(1, Math.max(0, vx));
+      var vy = Number(opts.position.y); if (isFinite(vy)) py = Math.min(1, Math.max(0, vy));
+    }
+    var x = bestInfo.left + bestInfo.width * px;
+    var y = bestInfo.top + bestInfo.height * py;
+    var topX = x + chain.offX;
+    var topY = y + chain.offY;
+    if (chain.els.length) {
+      var topProbe = _clipToViewport({ left: topX - 0.5, top: topY - 0.5, width: 1, height: 1, right: topX + 0.5, bottom: topY + 0.5 }, window);
+      if (!(topProbe.area > 0)) {
+        if (force) throw gaError("element has no rect inside the viewport: " + label, "permanent", "no_rect");
+        throw gaError("element center is outside the viewport", "transient");
+      }
+    }
+    if (!force) {
+      var hit = hitElementAtPoint(topX, topY);
+      if (!_isHitAllowed(el, hit)) {
+        throw gaError("element is obscured at center (" + Math.round(topX) + "," + Math.round(topY) + ") by " +
+                      describeHitTarget(hit) + " intercepts pointer events", "transient");
+      }
+    }
+    return { x: Math.round(topX), y: Math.round(topY), width: Math.round(best.width), height: Math.round(best.height) };
+  }
+
+  function rectOf(el) {
+    return _preparePoint(el, {});
   }
 
   function _mouseCalls(pos, clickCount) {
@@ -2012,10 +2322,10 @@ var __ga = (function () {
 
   async function click(selector, opts) {
     opts = opts || {};
+    var force = opts.force === true;
     var prep = await _actionGate(function () {
       var el = queryUnique(selector);
-      if (isDisabled(el)) throw gaError("element is disabled: " + selector, "transient");
-      var pos = rectOf(el);
+      var pos = _preparePoint(el, { force: force, selector: selector, position: opts.position });
       return { el: el, pos: pos };
     }, opts);
     var el = prep.value.el;
@@ -2024,22 +2334,27 @@ var __ga = (function () {
     if (!trusted) {
       try { el.focus(); } catch (_) {}
       el.click();
-      return { ok: true, trusted: false, selector: selector, x: pos.x, y: pos.y,
-               attempts: prep.attempts, waitedMs: prep.waitedMs };
+      return _attachDialogs({ ok: true, trusted: false, selector: selector, x: pos.x, y: pos.y,
+               attempts: prep.attempts, waitedMs: prep.waitedMs });
     }
     await cdp(_mouseCalls(pos, opts.clickCount || 1));
-    return { ok: true, trusted: true, selector: selector, x: pos.x, y: pos.y,
-             attempts: prep.attempts, waitedMs: prep.waitedMs };
+    return _attachDialogs({ ok: true, trusted: true, selector: selector, x: pos.x, y: pos.y,
+             attempts: prep.attempts, waitedMs: prep.waitedMs });
   }
 
   async function type(selector, text, opts) {
     opts = opts || {};
     if (typeof text !== "string") throw gaError("text must be a string", "permanent");
     if (text.length > 10000) throw gaError("text too long (>10000 chars)", "permanent");
+    var force = opts.force === true;
     var prep = await _actionGate(function () {
       var el = queryUnique(selector);
-      if (!isEditable(el)) throw gaError("element is not editable or is disabled/readonly: " + selector, "transient");
-      var pos = rectOf(el);
+      if (force) {
+        if (!_isEditableKind(el) || el.readOnly) throw gaError("element is not editable or is disabled/readonly: " + selector, "transient");
+      } else if (!isEditable(el)) {
+        throw gaError("element is not editable or is disabled/readonly: " + selector, "transient");
+      }
+      var pos = _preparePoint(el, { force: force, selector: selector, position: opts.position });
       return { el: el, pos: pos };
     }, opts);
     var el = prep.value.el;
@@ -2050,43 +2365,142 @@ var __ga = (function () {
       if (el.isContentEditable) {
         el.textContent = text;
       } else {
-        var proto = el.tagName === "TEXTAREA" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-        var desc = Object.getOwnPropertyDescriptor(proto, "value");
+        var ew = _winOf(el) || window;
+        var TA = ew.HTMLTextAreaElement || (typeof HTMLTextAreaElement !== "undefined" ? HTMLTextAreaElement : null);
+        var IN = ew.HTMLInputElement || (typeof HTMLInputElement !== "undefined" ? HTMLInputElement : null);
+        var proto = el.tagName === "TEXTAREA" ? (TA && TA.prototype) : (IN && IN.prototype);
+        var desc = proto ? Object.getOwnPropertyDescriptor(proto, "value") : null;
         if (desc && desc.set) desc.set.call(el, text); else el.value = text;
       }
-      el.dispatchEvent(new Event("input", { bubbles: true }));
-      el.dispatchEvent(new Event("change", { bubbles: true }));
-      return { ok: true, trusted: false, selector: selector, x: pos.x, y: pos.y, textLength: text.length,
-               attempts: prep.attempts, waitedMs: prep.waitedMs };
+      var Ev = (_winOf(el) && _winOf(el).Event) || Event;
+      el.dispatchEvent(new Ev("input", { bubbles: true }));
+      el.dispatchEvent(new Ev("change", { bubbles: true }));
+      return _attachDialogs({ ok: true, trusted: false, selector: selector, x: pos.x, y: pos.y, textLength: text.length,
+               attempts: prep.attempts, waitedMs: prep.waitedMs });
     }
     var calls = _mouseCalls(pos, 1);
     calls.push({ method: "Input.insertText", params: { text: text } });
     await cdp(calls);
-    return { ok: true, trusted: true, selector: selector, x: pos.x, y: pos.y, textLength: text.length,
-             attempts: prep.attempts, waitedMs: prep.waitedMs };
+    return _attachDialogs({ ok: true, trusted: true, selector: selector, x: pos.x, y: pos.y, textLength: text.length,
+             attempts: prep.attempts, waitedMs: prep.waitedMs });
+  }
+
+  /* ===== press: single keys + modifier combos ("Control+Shift+Tab") ===== */
+  var _MOD_ORDER = ["Control", "Alt", "Shift", "Meta"];
+  var _MOD_BITS = { Alt: 1, Control: 2, Meta: 4, Shift: 8 };
+  var _MOD_KEYS = { Control: 1, Shift: 1, Alt: 1, Meta: 1 };
+  var _KEY_ALIASES = {
+    ctrl: "Control", control: "Control",
+    shift: "Shift", alt: "Alt", option: "Alt",
+    meta: "Meta", cmd: "Meta", command: "Meta",
+    return: "Enter", enter: "Enter",
+    esc: "Escape", escape: "Escape",
+    space: "Space", spacebar: "Space",
+    plus: "Plus",
+    tab: "Tab", backspace: "Backspace", delete: "Delete", insert: "Insert",
+    home: "Home", end: "End", pageup: "PageUp", pagedown: "PageDown",
+    up: "ArrowUp", down: "ArrowDown", left: "ArrowLeft", right: "ArrowRight"
+  };
+
+  function _lookupKey(token) {
+    if (typeof token !== "string") return null;
+    var t = token.trim();
+    if (!t) return null;
+    var low = t.toLowerCase();
+    if (Object.prototype.hasOwnProperty.call(_KEY_ALIASES, low)) return _KEY_ALIASES[low];
+    for (var k in KEY_DEFS) {
+      if (Object.prototype.hasOwnProperty.call(KEY_DEFS, k) && k.toLowerCase() === low) return k;
+    }
+    if (/^[a-zA-Z0-9]$/.test(t)) return low;
+    return null;
+  }
+
+  function _keyDefFor(name) {
+    if (Object.prototype.hasOwnProperty.call(KEY_DEFS, name)) return KEY_DEFS[name];
+    if (/^[a-z]$/.test(name)) {
+      var up = name.toUpperCase();
+      return [name, "Key" + up, up.charCodeAt(0), name, up];
+    }
+    if (/^[0-9]$/.test(name)) {
+      return [name, "Digit" + name, name.charCodeAt(0), name, null];
+    }
+    return null;
+  }
+
+  function _parseCombo(spec) {
+    if (typeof spec !== "string" || !spec.trim()) {
+      throw gaError("key must be a non-empty string like \"Enter\" or \"Control+Shift+Tab\"", "permanent", "bad_combo");
+    }
+    var parts = spec.trim().split("+");
+    var names = [];
+    for (var i = 0; i < parts.length; i++) {
+      var seg = parts[i].trim();
+      if (!seg) throw gaError("bad key combo (empty segment): " + spec, "permanent", "bad_combo");
+      var n = _lookupKey(seg);
+      if (!n) {
+        throw gaError("key not allowed: " + seg + " (allowed: Enter, Tab, Escape, Backspace, Delete, Insert, " +
+          "ArrowUp/Down/Left/Right, Home, End, PageUp, PageDown, Space, F1-F12, a-z, 0-9, modifiers " +
+          "Control/Alt/Shift/Meta, and Plus Minus Comma Period Slash Semicolon Quote Backtick BracketLeft BracketRight Backslash)",
+          "permanent", "key_not_allowed");
+      }
+      names.push(n);
+    }
+    var mods = [];
+    for (var j = 0; j < names.length - 1; j++) {
+      var nm = names[j];
+      if (!_MOD_KEYS[nm]) {
+        throw gaError("bad key combo (non-modifier \"" + nm + "\" must be the last segment): " + spec, "permanent", "bad_combo");
+      }
+      if (mods.indexOf(nm) >= 0) {
+        throw gaError("bad key combo (duplicate modifier " + nm + "): " + spec, "permanent", "bad_combo");
+      }
+      mods.push(nm);
+    }
+    var baseName = names[names.length - 1];
+    if (names.length > 1 && _MOD_KEYS[baseName]) {
+      throw gaError("bad key combo (modifier cannot be the final key): " + spec, "permanent", "bad_combo");
+    }
+    var def = _keyDefFor(baseName);
+    if (!def) throw gaError("key not allowed: " + baseName, "permanent", "key_not_allowed");
+    var mask = 0;
+    var ordered = [];
+    for (var m = 0; m < _MOD_ORDER.length; m++) {
+      if (mods.indexOf(_MOD_ORDER[m]) >= 0) { ordered.push(_MOD_ORDER[m]); mask |= _MOD_BITS[_MOD_ORDER[m]]; }
+    }
+    return { mods: ordered, mask: mask, baseName: baseName, def: def };
   }
 
   async function press(key, opts) {
     opts = opts || {};
-    var def = KEY_DEFS[key];
-    if (!def) throw gaError("key not in whitelist: " + key, "permanent");
+    var combo = _parseCombo(key);
+    var def = combo.def;
+    var mask = combo.mask;
+    var shiftOnly = (mask === 8);
+    var hasOtherMod = (mask & 7) !== 0;
+    var keyName = def[0];
+    if (shiftOnly && /^[a-z]$/.test(keyName)) keyName = keyName.toUpperCase();
+    var text = null;
+    if (!hasOtherMod) text = shiftOnly ? (def[4] !== undefined ? def[4] : null) : (def[3] !== undefined ? def[3] : null);
     var base = {
-      key: def[0],
+      key: keyName,
       code: def[1],
       windowsVirtualKeyCode: def[2],
       nativeVirtualKeyCode: def[2]
     };
-    var kd = { type: "keyDown", key: def[0], code: def[1],
+    if (mask) base.modifiers = mask;
+    var kd = { type: "keyDown", key: keyName, code: def[1],
                windowsVirtualKeyCode: def[2], nativeVirtualKeyCode: def[2] };
-    if (def[3] !== null) { kd.text = def[3]; kd.unmodifiedText = def[3]; }
+    if (mask) kd.modifiers = mask;
+    if (text !== null) { kd.text = text; kd.unmodifiedText = text; }
     var calls = [
       { method: "Emulation.setFocusEmulationEnabled", params: { enabled: true } },
-      { method: "Input.dispatchKeyEvent", params: Object.assign({ type: "rawKeyDown" }, base) },
-      { method: "Input.dispatchKeyEvent", params: kd },
-      { method: "Input.dispatchKeyEvent", params: Object.assign({ type: "keyUp" }, base) }
+      { method: "Input.dispatchKeyEvent", params: Object.assign({ type: "rawKeyDown" }, base) }
     ];
+    if (text !== null) calls.push({ method: "Input.dispatchKeyEvent", params: kd });
+    calls.push({ method: "Input.dispatchKeyEvent", params: Object.assign({ type: "keyUp" }, base) });
     await cdp(calls);
-    return { ok: true, key: key };
+    var normalized = combo.mods.concat([combo.baseName]).join("+");
+    return { ok: true, key: normalized, modifiers: mask, steps: calls.length };
   }
 
   function read(selector, opts) {
@@ -2102,9 +2516,26 @@ var __ga = (function () {
     return { ok: true, selector: selector, text: text, truncated: truncated, length: full.length };
   }
 
+  function _pageTextIn(doc, depth, seen) {
+    if (!doc || depth > 8 || seen.indexOf(doc) >= 0) return "";
+    seen.push(doc);
+    var body = doc.body || doc.documentElement;
+    var t = body ? (body.innerText || body.textContent || "") : "";
+    var frames = [];
+    try { frames = doc.querySelectorAll ? (doc.querySelectorAll("iframe, frame") || []) : []; } catch (_) { frames = []; }
+    for (var i = 0; i < frames.length; i++) {
+      var fe = frames[i];
+      if (!fe || !_isFrameEl(fe)) continue;
+      var fi = _frameInfo(fe);
+      if (fi.kind === "same") {
+        var sub = _pageTextIn(fi.doc, depth + 1, seen);
+        if (sub) t += (t ? "\n" : "") + sub;
+      }
+    }
+    return t;
+  }
   function _pageText() {
-    if (document.body) return document.body.innerText || document.body.textContent || "";
-    return document.documentElement ? (document.documentElement.innerText || document.documentElement.textContent || "") : "";
+    return _pageTextIn(document, 0, []);
   }
 
   function verify(condition) {
@@ -2157,6 +2588,520 @@ var __ga = (function () {
     return { ok: true, mime: "image/png", dataUrl: "data:image/png;base64," + res.data };
   }
 
+  /* ===== native dialogs shim reader (window.__gaDialogs, MAIN world, disable_dialogs.js) ===== */
+  function _dialogApi() {
+    var w = (typeof window !== "undefined") ? window : null;
+    var api = w && w.__gaDialogs;
+    if (api && typeof api.report === "function") return api;
+    return null;
+  }
+
+  function _dialogCursor() {
+    var s = _refs;
+    if (!s.dialogs || typeof s.dialogs !== "object") s.dialogs = { seq: 0 };
+    var q = Number(s.dialogs.seq);
+    if (!isFinite(q) || q < 0) q = 0;
+    s.dialogs.seq = q;
+    return s.dialogs;
+  }
+
+  function _sanitizeDialogEntry(e) {
+    var o = {};
+    var seqN = Number(e.seq); o.seq = isFinite(seqN) ? seqN : 0;
+    if (e.type != null) o.type = String(e.type);
+    if (e.message != null) o.message = String(e.message).slice(0, 500);
+    if (e.default_value !== undefined) o.default_value = (e.default_value == null) ? null : String(e.default_value).slice(0, 200);
+    if (e.action != null) o.action = String(e.action);
+    if (e.return_value !== undefined) o.return_value = e.return_value;
+    if (e.ts != null) o.ts = Number(e.ts) || 0;
+    if (e.url != null) o.url = String(e.url);
+    if (e.title != null) o.title = String(e.title).slice(0, 200);
+    return o;
+  }
+
+  function _dialogPoll(api, since, all) {
+    var poll = null;
+    try { poll = api.report({ op: "poll", since: since }); } catch (_) { poll = null; }
+    if (!poll || typeof poll !== "object") {
+      throw gaError("__gaDialogs.report('poll') returned an invalid result", "transient");
+    }
+    var raw = Array.isArray(poll.entries) ? poll.entries : [];
+    var events = [];
+    var maxSeq = 0;
+    for (var i = 0; i < raw.length; i++) {
+      var e = raw[i];
+      if (!e || typeof e !== "object") continue;
+      var se = _sanitizeDialogEntry(e);
+      if (se.seq > maxSeq) maxSeq = se.seq;
+      if (!all && se.seq <= since) continue;
+      events.push(se);
+    }
+    if (events.length > 50) events = events.slice(events.length - 50);
+    var reported = Number(poll.seq);
+    if (!isFinite(reported) || reported < 0) reported = 0;
+    return { events: events, maxSeq: maxSeq, reported: reported, policy: poll.policy !== undefined ? poll.policy : null };
+  }
+
+  function _dialogDrain() {
+    try {
+      var api = _dialogApi();
+      if (!api) return [];
+      var cur = _dialogCursor();
+      var r = _dialogPoll(api, cur.seq, false);
+      var top = Math.max(cur.seq, r.maxSeq, r.reported);
+      cur.seq = top;
+      return r.events;
+    } catch (_) { return []; }
+  }
+
+  function _attachDialogs(result) {
+    try {
+      var evs = _dialogDrain();
+      if (evs && evs.length) result.dialogs = evs;
+    } catch (_) {}
+    return result;
+  }
+
+  function _validateDialogPolicy(p) {
+    if (p === undefined || p === null) return null;
+    if (typeof p !== "object" || Array.isArray(p)) {
+      throw gaError("dialog policy must be an object like {alert:'accept', confirm:'dismiss', prompt:{action:'accept', text:'hi'}}", "permanent", "bad_policy");
+    }
+    var out = {};
+    if (p.alert !== undefined) {
+      if (p.alert !== "accept" && p.alert !== "dismiss") throw gaError("invalid dialog policy alert: " + String(p.alert) + " (use 'accept'|'dismiss')", "permanent", "bad_policy");
+      out.alert = p.alert;
+    }
+    if (p.confirm !== undefined) {
+      if (p.confirm !== "accept" && p.confirm !== "dismiss") throw gaError("invalid dialog policy confirm: " + String(p.confirm) + " (use 'accept'|'dismiss')", "permanent", "bad_policy");
+      out.confirm = p.confirm;
+    }
+    if (p.prompt !== undefined) {
+      var pr = p.prompt;
+      if (!pr || typeof pr !== "object" || Array.isArray(pr)) {
+        throw gaError("invalid dialog policy prompt: expected {action?:'accept'|'dismiss', text?:string|null}", "permanent", "bad_policy");
+      }
+      var po = {};
+      if (pr.action !== undefined) {
+        if (pr.action !== "accept" && pr.action !== "dismiss") throw gaError("invalid dialog policy prompt.action: " + String(pr.action) + " (use 'accept'|'dismiss')", "permanent", "bad_policy");
+        po.action = pr.action;
+      }
+      if (pr.text !== undefined) {
+        if (pr.text !== null && typeof pr.text !== "string") throw gaError("invalid dialog policy prompt.text: must be a string or null", "permanent", "bad_policy");
+        po.text = pr.text;
+      }
+      out.prompt = po;
+    }
+    return out;
+  }
+
+  function dialogs(opts) {
+    opts = opts || {};
+    if (typeof opts !== "object" || Array.isArray(opts)) {
+      throw gaError("dialogs opts must be an object {policy?, since?, all?, clear?}", "permanent", "bad_args");
+    }
+    var newPolicy = _validateDialogPolicy(opts.policy);
+    var api = _dialogApi();
+    if (!api) {
+      return { ok: true, installed: false, policy: null, seq: 0, events: [],
+               hint: "disable_dialogs.js shim 未安装；原生弹窗会阻塞页面。请检查扩展是否加载。" };
+    }
+    var cur = _dialogCursor();
+    var policy = null;
+    if (newPolicy && Object.keys(newPolicy).length) {
+      var pr = null;
+      try { pr = api.report({ op: "policy", policy: newPolicy }); } catch (e) {
+        throw gaError("dialog policy rejected: " + String((e && e.message) || e), "permanent", "bad_policy");
+      }
+      if (!pr || pr.ok === false) {
+        throw gaError("dialog policy rejected: " + String((pr && pr.error) || "invalid policy"), "permanent", "bad_policy");
+      }
+      policy = pr.policy !== undefined ? pr.policy : newPolicy;
+    }
+    var all = opts.all === true;
+    var since;
+    if (all) since = 0;
+    else if (typeof opts.since === "number" && isFinite(opts.since) && opts.since >= 0) since = opts.since;
+    else since = cur.seq;
+    var r = _dialogPoll(api, since, all);
+    cur.seq = Math.max(cur.seq, r.maxSeq, r.reported);
+    if (policy === null) policy = r.policy;
+    if (opts.clear === true) {
+      try { api.report({ op: "clear" }); } catch (_) {}
+    }
+    return { ok: true, installed: true, policy: policy, seq: Math.max(r.reported, r.maxSeq), events: r.events };
+  }
+
+  /* ===== hover ===== */
+  async function hover(selector, opts) {
+    opts = opts || {};
+    var force = opts.force === true;
+    var prep = await _actionGate(function () {
+      var el = queryUnique(selector);
+      var pos = _preparePoint(el, { force: force, selector: selector, position: opts.position });
+      return { el: el, pos: pos };
+    }, opts);
+    var pos = prep.value.pos;
+    await cdp([
+      { method: "Emulation.setFocusEmulationEnabled", params: { enabled: true } },
+      { method: "Input.dispatchMouseEvent", params: { type: "mouseMoved", x: pos.x, y: pos.y, button: "none", buttons: 0 } }
+    ]);
+    return _attachDialogs({ ok: true, selector: selector, x: pos.x, y: pos.y });
+  }
+
+  /* ===== scrollIntoView ===== */
+  var _SCROLL_BLOCKS = { start: 1, center: 1, end: 1, nearest: 1 };
+  var _SCROLL_INLINES = { start: 1, center: 1, end: 1, nearest: 1 };
+
+  async function scrollIntoView(selector, opts) {
+    opts = opts || {};
+    var block = (opts.block === undefined || opts.block === null) ? "center" : String(opts.block);
+    var inline = (opts.inline === undefined || opts.inline === null) ? "nearest" : String(opts.inline);
+    if (!_SCROLL_BLOCKS[block]) throw gaError("bad scroll block: " + block + " (use start|center|end|nearest)", "permanent", "bad_args");
+    if (!_SCROLL_INLINES[inline]) throw gaError("bad scroll inline: " + inline + " (use start|center|end|nearest)", "permanent", "bad_args");
+    var prep = await _actionGate(function () {
+      var el = queryUnique(selector);
+      if (!el || typeof el.getBoundingClientRect !== "function") throw gaError("element not found", "transient");
+      if (!el.isConnected) throw gaError("element is not connected to the document: " + selector, "transient");
+      return el;
+    }, opts);
+    var el = prep.value;
+    var chain = _frameChain(el);
+    var win0 = _winOf(el) || window;
+    var before = el.getBoundingClientRect();
+    var sb = null;
+    try { sb = el.scrollIntoView({ block: block, inline: inline, behavior: "instant" }); } catch (_) {
+      try { el.scrollIntoView({ block: block, inline: inline, behavior: "auto" }); } catch (__) {}
+    }
+    if (sb && typeof sb.then === "function") { try { await sb; } catch (_) {} }
+    var after = el.getBoundingClientRect();
+    var vw = (typeof win0 !== "undefined" && win0.innerWidth) ? win0.innerWidth : 0;
+    var vh = (typeof win0 !== "undefined" && win0.innerHeight) ? win0.innerHeight : 0;
+    var inViewport = !!(after && after.width > 0 && after.height > 0 &&
+      after.left < vw && after.right > 0 && after.top < vh && after.bottom > 0);
+    if (inViewport && chain.els.length) {
+      var tw = (typeof window !== "undefined" && window.innerWidth) ? window.innerWidth : 0;
+      var th = (typeof window !== "undefined" && window.innerHeight) ? window.innerHeight : 0;
+      var tx = after.left + chain.offX, ty = after.top + chain.offY;
+      inViewport = !!(tx < tw && ty < th && tx + after.width > 0 && ty + after.height > 0);
+    }
+    var scrolled = false;
+    if (before && after) {
+      scrolled = Math.abs(after.left - before.left) > 1 || Math.abs(after.top - before.top) > 1;
+    }
+    var topW = (typeof window !== "undefined" && window.innerWidth) ? window.innerWidth : 0;
+    var topH = (typeof window !== "undefined" && window.innerHeight) ? window.innerHeight : 0;
+    return {
+      ok: true,
+      selector: selector,
+      scrolled: scrolled,
+      in_viewport: inViewport,
+      rect: { x: Math.round(after.left + chain.offX), y: Math.round(after.top + chain.offY), width: Math.round(after.width), height: Math.round(after.height) },
+      viewport: { width: Math.round(topW), height: Math.round(topH) },
+      attempts: prep.attempts,
+      waitedMs: prep.waitedMs
+    };
+  }
+
+  /* ===== check / uncheck ===== */
+  var _CHECK_ROLES = { checkbox: 1, switch: 1, menuitemcheckbox: 1, radio: 1 };
+
+  function _checkableKind(el) {
+    var tag = _tagOf(el);
+    if (tag === "INPUT") {
+      var t = String(el.type || "").toLowerCase();
+      if (t === "checkbox") return { state: "input", radio: false };
+      if (t === "radio") return { state: "input", radio: true };
+      return null;
+    }
+    var role = "";
+    try { role = String(el.getAttribute ? (el.getAttribute("role") || "") : "").trim().toLowerCase(); } catch (_) { role = ""; }
+    if (role && _CHECK_ROLES[role]) return { state: "aria", radio: role === "radio" };
+    return null;
+  }
+
+  function _isCheckedState(el, kind) {
+    if (kind.state === "input") return el.checked === true;
+    try { return String(el.getAttribute("aria-checked") || "").toLowerCase() === "true"; } catch (_) { return false; }
+  }
+
+  function _nextFrame() {
+    return new Promise(function (resolve) {
+      var done = false;
+      function fin() { if (!done) { done = true; resolve(); } }
+      if (typeof requestAnimationFrame === "function") {
+        try { requestAnimationFrame(fin); } catch (_) {}
+        setTimeout(fin, 50);
+      } else {
+        setTimeout(fin, 0);
+      }
+    });
+  }
+
+  async function _checkAction(selector, opts, target) {
+    opts = opts || {};
+    var force = opts.force === true;
+    var trusted = opts.trusted !== false;
+    var prep = await _actionGate(function () {
+      var el = queryUnique(selector);
+      var kind = _checkableKind(el);
+      if (!kind) throw gaError("element is not checkable (expected input[type=checkbox|radio] or role checkbox/switch/menuitemcheckbox/radio): " + selector, "permanent", "not_checkable");
+      if (!el.isConnected) throw gaError("element is not connected to the document: " + selector, "transient");
+      if (!target && kind.radio) throw gaError("cannot uncheck a radio (select another radio in the group instead): " + selector, "permanent", "cannot_uncheck_radio");
+      var before = _isCheckedState(el, kind);
+      if (before === target) return { el: el, kind: kind, before: before, pos: null };
+      var pos = _preparePoint(el, { force: force, selector: selector });
+      return { el: el, kind: kind, before: before, pos: pos };
+    }, opts);
+    var v = prep.value;
+    var el = v.el;
+    if (v.pos === null) {
+      return _attachDialogs({ ok: true, selector: selector, checked: v.before, changed: false, state: v.kind.state });
+    }
+    if (!trusted) {
+      try { el.focus(); } catch (_) {}
+      el.click();
+    } else {
+      await cdp(_mouseCalls(v.pos, 1));
+    }
+    await sleep(0);
+    await _nextFrame();
+    var after = _isCheckedState(el, v.kind);
+    if (after !== target) {
+      throw gaError("check failed: " + selector + " expected checked=" + target + " but read back checked=" + after +
+                    " (before=" + v.before + "); if this is a custom widget that does not toggle on click, use snapshot + click",
+                    "permanent", "check_failed");
+    }
+    return _attachDialogs({ ok: true, selector: selector, checked: after, changed: true, state: v.kind.state });
+  }
+
+  async function check(selector, opts) {
+    return _checkAction(selector, opts, true);
+  }
+
+  async function uncheck(selector, opts) {
+    return _checkAction(selector, opts, false);
+  }
+
+  /* ===== selectOption (native <select> only) ===== */
+  function _normLabel(s) {
+    return String(s == null ? "" : s).replace(/\s+/g, " ").trim();
+  }
+
+  function _optionLabel(o) {
+    var raw = (o && o.label != null && String(o.label) !== "") ? o.label : (o && o.textContent != null ? o.textContent : "");
+    return _normLabel(raw);
+  }
+
+  function _selectOptions(el) {
+    if (el && el.options && typeof el.options.length === "number") {
+      return Array.prototype.slice.call(el.options);
+    }
+    if (el && typeof el.querySelectorAll === "function") {
+      try { return Array.prototype.slice.call(el.querySelectorAll("option")); } catch (_) {}
+    }
+    return [];
+  }
+
+  function _optionSummary(o, idx) {
+    return {
+      value: String(o.value == null ? "" : o.value),
+      label: _optionLabel(o),
+      index: idx,
+      disabled: !!o.disabled,
+      selected: o.selected === true
+    };
+  }
+
+  function _asArr(v) { return Array.isArray(v) ? v : [v]; }
+
+  function _planSelect(el, opts, selector) {
+    var list = _selectOptions(el);
+    var isMulti = el.multiple === true;
+    var hasArr = (opts.values !== undefined) || (opts.labels !== undefined) || (opts.indices !== undefined);
+    var hasSingle = (opts.value !== undefined) || (opts.label !== undefined) || (opts.index !== undefined);
+    if (!hasArr && !hasSingle) {
+      throw gaError("selectOption requires a matcher: value/label/index (single) or values/labels/indices (multiple): " + selector, "permanent", "bad_args");
+    }
+    var vals = opts.values !== undefined ? _asArr(opts.values) : null;
+    var lbls = opts.labels !== undefined ? _asArr(opts.labels) : null;
+    var idxs = opts.indices !== undefined ? _asArr(opts.indices) : null;
+    var arrLen = 0;
+    if (vals) arrLen = Math.max(arrLen, vals.length);
+    if (lbls) arrLen = Math.max(arrLen, lbls.length);
+    if (idxs) arrLen = Math.max(arrLen, idxs.length);
+    if (arrLen > 1 && !isMulti) {
+      throw gaError("select is not multiple; cannot select " + arrLen + " options: " + selector, "permanent", "not_multiple");
+    }
+    var hits = [];
+    function addHit(idx) { if (hits.indexOf(idx) < 0) hits.push(idx); }
+    function matchValue(wantV) {
+      var wv = String(wantV);
+      for (var a = 0; a < list.length; a++) if (String(list[a].value == null ? "" : list[a].value) === wv) addHit(a);
+    }
+    function matchLabel(wantL) {
+      var wl = _normLabel(wantL);
+      for (var b = 0; b < list.length; b++) if (_optionLabel(list[b]) === wl) addHit(b);
+    }
+    function matchIndex(ixRaw) {
+      var ix = Number(ixRaw);
+      if (!isFinite(ix) || Math.floor(ix) !== ix || ix < 0 || ix >= list.length) {
+        throw gaError("option index out of range: " + String(ixRaw) + " (valid 0.." + Math.max(0, list.length - 1) + "): " + selector, "permanent", "option_not_found");
+      }
+      addHit(ix);
+    }
+    if (opts.value !== undefined) matchValue(opts.value);
+    if (opts.label !== undefined) matchLabel(opts.label);
+    if (opts.index !== undefined) matchIndex(opts.index);
+    if (vals) for (var i = 0; i < vals.length; i++) matchValue(vals[i]);
+    if (lbls) for (var j = 0; j < lbls.length; j++) matchLabel(lbls[j]);
+    if (idxs) for (var k = 0; k < idxs.length; k++) matchIndex(idxs[k]);
+    if (!hits.length) {
+      var avail = [];
+      for (var d = 0; d < list.length && d < 10; d++) avail.push({ value: String(list[d].value == null ? "" : list[d].value), label: _optionLabel(list[d]), index: d });
+      var availStr = JSON.stringify(avail);
+      if (availStr.length > 300) availStr = availStr.slice(0, 300) + "...";
+      var matchers = { value: opts.value, label: opts.label, index: opts.index, values: opts.values, labels: opts.labels, indices: opts.indices };
+      throw gaError("option not found in " + selector + " for " + JSON.stringify(matchers) +
+                    "; available options (first " + avail.length + " of " + list.length + "): " + availStr, "permanent", "option_not_found");
+    }
+    hits.sort(function (a, b) { return a - b; });
+    if (hits.length > 1 && !isMulti) {
+      throw gaError("select is not multiple; matcher matched " + hits.length + " options (indices " + hits.join(",") + "): " + selector, "permanent", "not_multiple");
+    }
+    for (var h = 0; h < hits.length; h++) {
+      if (list[hits[h]].disabled) {
+        throw gaError("option is disabled: index=" + hits[h] + " value=" + JSON.stringify(String(list[hits[h]].value == null ? "" : list[hits[h]].value)) + " in " + selector, "permanent", "option_disabled");
+      }
+    }
+    return { list: list, hits: hits, multiple: isMulti };
+  }
+
+  async function selectOption(selector, opts) {
+    opts = opts || {};
+    if (typeof opts !== "object" || Array.isArray(opts)) throw gaError("selectOption opts must be an object", "permanent", "bad_args");
+    var prep = await _actionGate(function () {
+      var el = queryUnique(selector);
+      if (!el.isConnected) throw gaError("element is not connected to the document: " + selector, "transient");
+      if (_tagOf(el) !== "SELECT") throw gaError("element is not a native <select>: " + selector + " (use snapshot + click for custom dropdowns)", "permanent", "not_select");
+      if (isDisabled(el)) throw gaError("element is disabled: " + selector, "transient");
+      return { el: el, plan: _planSelect(el, opts, selector) };
+    }, opts);
+    var el = prep.value.el;
+    var plan = prep.value.plan;
+    var list = plan.list;
+    var beforeVal = String(el.value == null ? "" : el.value);
+    var beforeSel = [];
+    var changed = false;
+    for (var j = 0; j < list.length; j++) {
+      beforeSel.push(list[j].selected === true);
+      var want = plan.hits.indexOf(j) >= 0;
+      if (beforeSel[j] !== want) {
+        try { list[j].selected = want; } catch (_) {}
+        if (list[j].selected !== want) {
+          try { list[j].selected = want; } catch (_) {}
+        }
+      }
+    }
+    var afterVal = String(el.value == null ? "" : el.value);
+    if (afterVal !== beforeVal) changed = true;
+    for (var j2 = 0; j2 < list.length; j2++) {
+      if ((list[j2].selected === true) !== beforeSel[j2]) changed = true;
+    }
+    if (changed) {
+      try { el.dispatchEvent(new Event("input", { bubbles: true, composed: true })); } catch (_) {}
+      try { el.dispatchEvent(new Event("change", { bubbles: true })); } catch (_) {}
+    }
+    var selected = [];
+    for (var k = 0; k < list.length; k++) if (list[k].selected === true) selected.push(_optionSummary(list[k], k));
+    return _attachDialogs({ ok: true, selector: selector, multiple: plan.multiple, selected: selected, changed: changed });
+  }
+
+  /* ===== setFiles (DOM.setFileInputFiles via trusted CDP relay) ===== */
+  var _ABS_PATH_RE = /^(?:[A-Za-z]:[\\/]|\\\\|\/)/;
+
+  function _cdpErrText(e) {
+    if (!e) return "";
+    return String((e.message || "") + " " + (e.error || "") + " " + (e.code || ""));
+  }
+
+  async function setFiles(selector, paths, opts) {
+    opts = opts || {};
+    if (typeof selector !== "string" || !selector.trim()) throw gaError("selector must be a non-empty string", "permanent", "bad_args");
+    if (typeof selector === "string" && parseRef(selector)) {
+      throw gaError("setFiles does not support ref selectors: " + selector + " (use a CSS selector for the <input type=file>)", "permanent", "ref_not_supported");
+    }
+    if (!Array.isArray(paths) || paths.length < 1 || paths.length > 10) {
+      throw gaError("paths must be an array of 1..10 absolute file paths", "permanent", "bad_args");
+    }
+    var clean = [];
+    for (var i = 0; i < paths.length; i++) {
+      if (typeof paths[i] !== "string") throw gaError("paths[" + i + "] must be a string", "permanent", "bad_args");
+      var p = paths[i].trim();
+      if (!p || !_ABS_PATH_RE.test(p) || /[\u0000\r\n]/.test(p)) {
+        throw gaError("path must be absolute (e.g. C:\\dir\\file.pdf or /tmp/file.pdf): " + JSON.stringify(paths[i]), "permanent", "not_absolute");
+      }
+      clean.push(p);
+    }
+    var prep = await _actionGate(function () {
+      var el = queryUnique(selector);
+      if (!el.isConnected) throw gaError("element is not connected to the document: " + selector, "transient");
+      if (_tagOf(el) !== "INPUT") throw gaError("element is not a file input: " + selector, "permanent", "no_file_input");
+      var t = String(el.type || "").toLowerCase();
+      if (t !== "file") throw gaError("element is not a file input (type=" + t + "): " + selector, "permanent", "no_file_input");
+      if (isDisabled(el)) throw gaError("element is disabled: " + selector, "transient");
+      return { el: el };
+    }, opts);
+    var el = prep.value.el;
+    if (_docOf(el) !== document) {
+      throw gaError("setFiles only supports elements in the main document (CDP DOM.querySelector is main-frame only): " + selector +
+                    " is inside a same-origin iframe", "permanent", "frame_not_supported");
+    }
+    var inShadow = false;
+    try { if (el.getRootNode && el.getRootNode() && el.getRootNode().host) inShadow = true; } catch (_) {}
+    if (inShadow) throw gaError("shadow DOM file input is not reachable via DOM.querySelector: " + selector, "permanent", "shadow_input_unsupported");
+    var calls = [
+      { method: "DOM.getDocument", params: {}} ,
+      { method: "DOM.querySelector", params: { nodeId: "$0.root.nodeId", selector: selector.trim() } },
+      { method: "DOM.setFileInputFiles", params: { files: clean, nodeId: "$1.nodeId" } }
+    ];
+    var results;
+    try {
+      results = await cdp(calls);
+    } catch (e) {
+      var txt = _cdpErrText(e);
+      if (/not found|file.*does not exist|no such file|path not found|cannot find/i.test(txt) && !/file input/i.test(txt)) {
+        throw gaError("file not found on disk: " + JSON.stringify(clean), "permanent", "file_not_found");
+      }
+      if (/node|element|selector|No node|query/i.test(txt)) {
+        throw gaError("file input query failed (DOM.querySelector): " + txt, "transient", "file_input_not_reachable");
+      }
+      throw e;
+    }
+    if (!Array.isArray(results) || results.length < 2) {
+      throw gaError("CDP DOM relay returned no result for file input: " + selector, "transient", "file_input_not_reachable");
+    }
+    var q = results[1];
+    var nodeId = q ? Number(q.nodeId) : 0;
+    if (!nodeId || nodeId <= 0) {
+      throw gaError("file input is not reachable via DOM.querySelector (nodeId=" + String(nodeId) + "): " + selector, "permanent", "file_input_not_reachable");
+    }
+    var fl = el.files;
+    var files = [];
+    if (fl && typeof fl.length === "number") {
+      for (var f = 0; f < fl.length; f++) {
+        var fi = fl[f];
+        files.push({
+          name: String(fi.name || ""),
+          size: Number(fi.size || 0),
+          lastModified: Number(fi.lastModified || 0),
+          type: String(fi.type || "")
+        });
+      }
+    }
+    return _attachDialogs({ ok: true, selector: selector, count: files.length, files: files });
+  }
+
   return {
     cdp: cdp,
     cdpCall: cdpCall,
@@ -2168,7 +3113,14 @@ var __ga = (function () {
     wait: wait,
     sleep: sleep,
     shot: shot,
-    snapshot: snapshot
+    snapshot: snapshot,
+    hover: hover,
+    scrollIntoView: scrollIntoView,
+    check: check,
+    uncheck: uncheck,
+    selectOption: selectOption,
+    setFiles: setFiles,
+    dialogs: dialogs
   };
 })();
 """
@@ -2297,6 +3249,66 @@ def _ga_normalize_error(err):
     return text, {'name': 'Error', 'message': text}
 
 
+def _ga_downloads_poll(driver, since_ms, limit=10):
+    """P1-2 (W5): poll the extension bridge for downloads started since since_ms.
+
+    Sends the existing JSON cmd envelope {"cmd":"downloads","method":"poll",...}
+    via driver.execute_js. The WS cmd branch returns the whole result object
+    {ok:true, downloads:[...]} (no data wrapper -> TMWebDriver wraps as {'data': ...});
+    a bare list is accepted too. Any exception / ok:false / unknown shape (old
+    extension without the downloads cmd) -> silent None (zero regression).
+    """
+    try:
+        _cmd = json.dumps({"cmd": "downloads", "method": "poll",
+                           "since": int(since_ms), "limit": int(limit)})
+        resp = driver.execute_js(_cmd)
+    except Exception:
+        return None
+    if not isinstance(resp, dict):
+        return None
+    data = resp.get("data") if "data" in resp else resp
+    if isinstance(data, list):
+        return data
+    if isinstance(data, dict):
+        if data.get("ok") is False:
+            return None
+        dls = data.get("downloads")
+        if isinstance(dls, list):
+            return dls
+    return None
+
+
+def _ga_normalize_downloads(items, limit=10):
+    """P1-2 (W5): cap to `limit` entries; filename > 400 chars is truncated + filename_truncated."""
+    out = []
+    try:
+        seq = list(items or [])[:max(0, int(limit))]
+    except Exception:
+        return out
+    for it in seq:
+        if isinstance(it, dict):
+            it = dict(it)
+            fn = it.get("filename")
+            if isinstance(fn, str) and len(fn) > 400:
+                it["filename"] = fn[:400]
+                it["filename_truncated"] = True
+        out.append(it)
+    return out
+
+
+def _ga_normalize_newtabs(newTabs):
+    """P1-2 (W5): normalize each entry to {id, url, title}; missing fields -> '' (drop ts etc.)."""
+    out = []
+    for t in (newTabs or []):
+        if isinstance(t, dict):
+            out.append({"id": t.get("id") if t.get("id") is not None else "",
+                        "url": t.get("url") if t.get("url") is not None else "",
+                        "title": t.get("title") if t.get("title") is not None else ""})
+        else:
+            out.append({"id": "", "url": "" if t is None else str(t), "title": ""})
+    return out
+
+
 def execute_js_rich(script, driver, no_monitor=False):
     last_html = None; visibility = None
     if not no_monitor:
@@ -2312,6 +3324,7 @@ def execute_js_rich(script, driver, no_monitor=False):
             except: pass
     result = None;  error_msg = None;  error_info = None;  reloaded = False; newTabs = []
     phases_summary = None
+    _t0_ms = None  # P1-2 (W5): script start (ms) for downloads poll; envelope path stays None
     before_sids = set(driver.get_session_dict().keys()); response = {}
     try:
         print(f"Executing: {script[:250]} ...")
@@ -2324,6 +3337,8 @@ def execute_js_rich(script, driver, no_monitor=False):
             if response.get('closed', 0) == 1: reloaded = True
         else:
             _phases = _ga_split_phases(_script)
+            try: _t0_ms = int(time.time() * 1000)  # P1-2 (W5): multi-phase starts at first phase
+            except Exception: _t0_ms = None
             if len(_phases) <= 1:
                 # Single-phase: inline helper prelude only, zero extra host RPC.
                 _code = _GA_HELPERS_JS + "\n" + (_phases[0] if _phases else _script)
@@ -2405,6 +3420,36 @@ def execute_js_rich(script, driver, no_monitor=False):
             if error_info.get('kind'): rr['kind'] = error_info['kind']
             if error_info.get('code'): rr['code'] = error_info['code']
             rr['error_info'] = error_info
+    # === P1-2 (W5): newTabs normalization + switch-tab hint + downloads auto-collect ===
+    # Best-effort only: any failure (incl. the AST-extracted receipt stub env, which has no
+    # time.time / _ga_downloads_poll / _ga_normalize_newtabs) is swallowed and leaves rr as-is.
+    try:
+        if rr.get('newTabs'):
+            try:
+                rr['newTabs'] = _ga_normalize_newtabs(rr.get('newTabs'))
+            except Exception:
+                pass
+            if rr.get('status') == 'success' and not rr.get('hint'):
+                rr['hint'] = ("新标签已打开（newTabs）。可用 web_execute_js(switch_tab_id=<id>) 切到该标签，"
+                              "或 web_scan(tabs_only=true) 查看所有标签。")
+    except Exception:
+        pass
+    try:
+        if _t0_ms is not None and 'downloads' not in rr:
+            _dls = _ga_downloads_poll(driver, _t0_ms - 500)
+            if _dls:
+                _dls = _ga_normalize_downloads(_dls, limit=10)
+                if _dls:
+                    rr['downloads'] = _dls
+                    try:
+                        if any(isinstance(_x, dict) and _x.get('state') == 'inProgress' for _x in _dls):
+                            rr['downloads_hint'] = ('有下载仍在进行中（state=inProgress）：可用 web_execute_js(script='
+                                                    '\'{"cmd":"downloads","method":"poll","since":<startTime>}\')'
+                                                    ' 再次查询，或 await __ga.sleep(500) 后再查。')
+                    except Exception:
+                        pass
+    except Exception:
+        pass
     if no_monitor: return rr
     # Round-4 visible-tab fast path: when the baseline reported the tab is VISIBLE
     # (document.hidden === False) and no reload/newTabs invalidated the baseline, replace the

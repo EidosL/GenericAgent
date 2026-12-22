@@ -34,8 +34,16 @@ class PhaseDriver:
         return {"data": "default"}
 
 
+def _is_downloads_poll(call):
+    try:
+        obj = json.loads(call)
+    except Exception:
+        return False
+    return isinstance(obj, dict) and obj.get("cmd") == "downloads"
+
+
 def _phase_calls(driver):
-    return [c for c in driver.calls if c != simphtml._GA_PROBE_JS]
+    return [c for c in driver.calls if c != simphtml._GA_PROBE_JS and not _is_downloads_poll(c)]
 
 
 def test_split_phases_requires_own_line_and_handles_crlf():
@@ -95,7 +103,7 @@ def test_single_phase_injects_helper_with_zero_extra_rpc():
     d.execute_js = lambda script, **kw: (d.calls.append(script) or {"data": 42})
     rr = simphtml.execute_js_rich("return 42", d, no_monitor=True)
     assert rr["status"] == "success" and rr["js_return"] == 42, rr
-    assert d.calls == [simphtml._GA_HELPERS_JS + "\nreturn 42"], d.calls
+    assert _phase_calls(d) == [simphtml._GA_HELPERS_JS + "\nreturn 42"], d.calls
     assert "phases" not in rr
 
 

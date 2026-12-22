@@ -6,7 +6,10 @@
     'Input.dispatchMouseEvent': 1,
     'Input.insertText': 1,
     'Input.dispatchKeyEvent': 1,
-    'Page.captureScreenshot': 1
+    'Page.captureScreenshot': 1,
+    'DOM.getDocument': 1,
+    'DOM.querySelector': 1,
+    'DOM.setFileInputFiles': 1
   };
   window.addEventListener('message', function(ev){
     if (ev.source !== window) return;

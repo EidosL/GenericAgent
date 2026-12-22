@@ -656,6 +656,801 @@ function mkBtn(text, attrs) { const b = new El("button", attrs); if (text != nul
     rec("actiongate_interval_clamped_min20", cAttempts >= 2 && cAttempts <= 6, cMsg);
   }
 
+  // ===================== W4: P1 helper cases (W1 actions + dialogs + setFiles) =====================
+  function installCdp(sb, handler) {
+    vm.runInContext("this.__gaWinRef = window;", sb);
+    const listeners = [];
+    sb.addEventListener = function (t, fn) { if (t === "message") listeners.push(fn); };
+    sb.removeEventListener = function (t, fn) { if (t === "message") { const i = listeners.indexOf(fn); if (i >= 0) listeners.splice(i, 1); } };
+    sb.__cdpLog = [];
+    sb.postMessage = function (msg) {
+      if (!msg || !msg.__gaCdpReq) return;
+      const reqId = msg.__gaCdpReq;
+      const calls = msg.calls || [];
+      sb.__cdpLog.push(calls);
+      let ok = true, results = [], error = "";
+      try {
+        results = calls.map(function (c, idx) {
+          const m = c.method, p = c.params || {};
+          if (handler) { const r = handler(m, p, c, idx, calls); if (r !== undefined) return r; }
+          if (m === "DOM.getDocument") return { root: { nodeId: 7 } };
+          if (m === "DOM.querySelector") return { nodeId: 42 };
+          return {};
+        });
+      } catch (e) { ok = false; error = String((e && e.message) || e); }
+      setTimeout(function () {
+        const ev = { source: sb.__gaWinRef, data: { __gaCdpResp: reqId, ok: ok, results: results, error: error } };
+        listeners.slice().forEach(function (fn) { try { fn(ev); } catch (_) {} });
+      }, 0);
+    };
+    return sb;
+  }
+  function lastCdp(sb) { const l = sb.__cdpLog || []; return l[l.length - 1] || []; }
+  function dkCalls(sb) { return lastCdp(sb).filter(function (c) { return c.method === "Input.dispatchKeyEvent"; }); }
+  function makeDialogShim(sb) {
+    const shim = {
+      policy: { alert: "accept", confirm: "accept", prompt: { action: "accept", text: null } },
+      entries: [], seq: 0, ops: [], rejectPolicy: false
+    };
+    shim.push = function (e) {
+      shim.seq += 1;
+      const o = Object.assign({ seq: shim.seq, ts: 1000 + shim.seq, url: "https://t.example/", title: "T" }, e);
+      shim.entries.push(o);
+      return o;
+    };
+    shim.report = function (o) {
+      o = o || {};
+      shim.ops.push(o);
+      if (o.op === "poll") {
+        const since = Number(o.since) || 0;
+        return { ok: true, seq: shim.seq, policy: JSON.parse(JSON.stringify(shim.policy)),
+          entries: shim.entries.filter(function (e) { return e.seq > since; }) };
+      }
+      if (o.op === "policy") {
+        if (shim.rejectPolicy) return { ok: false, error: "shim rejected policy" };
+        shim.policy = Object.assign({}, shim.policy, JSON.parse(JSON.stringify(o.policy || {})));
+        return { ok: true, policy: JSON.parse(JSON.stringify(shim.policy)) };
+      }
+      if (o.op === "clear") { shim.entries = []; return { ok: true }; }
+      return { ok: true };
+    };
+    sb.__gaDialogs = shim;
+    return shim;
+  }
+  async function catchInfo(fn) {
+    try { await fn(); return { thrown: false, message: "", kind: "", code: "" }; }
+    catch (e) { return { thrown: true, message: String((e && e.message) || e), kind: (e && e.kind) || "", code: (e && e.code) || "" }; }
+  }
+  function isErr(r, re, kind, code) {
+    return !!(r && r.thrown && re.test(r.message) && (!kind || r.kind === kind) && (!code || r.code === code));
+  }
+  function mkSelect(id, opts, multiple) {
+    const sel = new El("select", { id: id });
+    sel.multiple = multiple === true;
+    sel.value = "";
+    opts.forEach(function (o) {
+      const op = new El("option", { value: o[0] });
+      op.value = o[0];
+      op.selected = o[2] === true;
+      op.disabled = o[3] === true;
+      op.appendChild(mkText(o[1]));
+      sel.appendChild(op);
+    });
+    return sel;
+  }
+  function evCount(sel) {
+    const ev = { input: 0, change: 0 };
+    sel.dispatchEvent = function (e) { ev[e.type] = (ev[e.type] || 0) + 1; return true; };
+    return ev;
+  }
+
+  // ---- selectOption ----
+  {
+    const body = resetDoc();
+    const sel = mkSelect("sel", [["a", "A"], ["b", "香蕉"], ["c", "C"]]);
+    body.appendChild(sel);
+    const ev = evCount(sel);
+    const r1 = await ga.selectOption("#sel", { label: "香蕉" });
+    const r2 = await ga.selectOption("#sel", { index: 0 });
+    const r3 = await ga.selectOption("#sel", { value: "c" });
+    const ops = sel.childNodes.filter(function (n) { return n.tagName === "OPTION"; });
+    rec("select_single_value_label_index",
+      r1.ok === true && r1.changed === true && r1.multiple === false && r1.selected.length === 1 &&
+      r1.selected[0].value === "b" && r1.selected[0].label === "香蕉" && r1.selected[0].index === 1 &&
+      r2.ok === true && r2.changed === true && r2.selected.length === 1 && r2.selected[0].value === "a" &&
+      r3.ok === true && r3.changed === true && r3.selected.length === 1 && r3.selected[0].value === "c" &&
+      ops[2].selected === true && ops[1].selected === false && ops[0].selected === false &&
+      ev.input === 3 && ev.change === 3,
+      JSON.stringify({ r1: r1.selected, r2: r2.selected, r3: r3.selected, ev: ev }));
+  }
+  {
+    const body = resetDoc();
+    const sel = mkSelect("msel", [["a", "A"], ["b", "B"], ["c", "C"]], true);
+    body.appendChild(sel);
+    const ev = evCount(sel);
+    const r = await ga.selectOption("#msel", { values: ["a", "c"] });
+    rec("select_multi_values",
+      r.ok === true && r.changed === true && r.multiple === true && r.selected.length === 2 &&
+      r.selected[0].value === "a" && r.selected[1].value === "c" &&
+      r.selected[0].selected === true && r.selected[1].selected === true &&
+      ev.input === 1 && ev.change === 1,
+      JSON.stringify({ selected: r.selected, ev: ev }));
+  }
+  {
+    resetDoc();
+    const d = new El("div", { id: "d" });
+    DOC.body.appendChild(d);
+    const cd = await catchInfo(function () { return ga.selectOption("#d", { value: "x" }); });
+    rec("select_not_select", isErr(cd, /not a native <select>/, "permanent", "not_select"), cd.kind + "/" + cd.code + ": " + cd.message);
+  }
+  {
+    const body = resetDoc();
+    const sel = mkSelect("sel", [["a", "A"], ["b", "B"], ["c", "C"]]);
+    body.appendChild(sel);
+    const ev = evCount(sel);
+    const cd = await catchInfo(function () { return ga.selectOption("#sel", { label: "不存在" }); });
+    rec("select_option_not_found_lists_options",
+      isErr(cd, /option not found/, "permanent", "option_not_found") &&
+      /available options/.test(cd.message) && /"a"/.test(cd.message) && /"c"/.test(cd.message) &&
+      ev.input === 0 && ev.change === 0,
+      cd.kind + "/" + cd.code + ": " + cd.message);
+  }
+  {
+    const body = resetDoc();
+    const sel = mkSelect("sel", [["a", "A"], ["b", "B"]]);
+    body.appendChild(sel);
+    const ev = evCount(sel);
+    const cd = await catchInfo(function () { return ga.selectOption("#sel", { values: ["a", "b"] }); });
+    rec("select_not_multiple", isErr(cd, /not multiple/, "permanent", "not_multiple") && ev.input === 0 && ev.change === 0,
+      cd.kind + "/" + cd.code + ": " + cd.message);
+  }
+  {
+    const body = resetDoc();
+    const sel = mkSelect("sel", [["a", "A"], ["b", "B", false, true]]);
+    body.appendChild(sel);
+    const ev = evCount(sel);
+    const cd = await catchInfo(function () { return ga.selectOption("#sel", { value: "b" }); });
+    rec("select_disabled_option", isErr(cd, /option is disabled/, "permanent", "option_disabled") && ev.input === 0 && ev.change === 0,
+      cd.kind + "/" + cd.code + ": " + cd.message);
+  }
+  {
+    const body = resetDoc();
+    const sel = mkSelect("sel", [["a", "A", true], ["b", "B"]]);
+    body.appendChild(sel);
+    sel.value = "a";
+    const ev = evCount(sel);
+    const r = await ga.selectOption("#sel", { value: "a" });
+    rec("select_no_change_no_events",
+      r.ok === true && r.changed === false && r.selected.length === 1 && r.selected[0].value === "a" &&
+      ev.input === 0 && ev.change === 0,
+      JSON.stringify({ r: r, ev: ev }));
+  }
+
+  // ---- scrollIntoView ----
+  {
+    const body = resetDoc();
+    const far = new El("div", { id: "far" });
+    far._rects = [{ left: 10, top: 2000, width: 100, height: 20 }];
+    let gotOpts = null;
+    far.scrollIntoView = function (o) { gotOpts = o; this._rects = [{ left: 12, top: 300, width: 100, height: 20 }]; };
+    body.appendChild(far);
+    const r = await ga.scrollIntoView("#far", { block: "center" });
+    rec("scroll_center_returns_rect",
+      r.ok === true && r.scrolled === true && r.in_viewport === true &&
+      r.rect.x === 12 && r.rect.y === 300 && r.rect.width === 100 && r.rect.height === 20 &&
+      r.viewport.width === 1024 && r.viewport.height === 768 &&
+      gotOpts && gotOpts.block === "center" && gotOpts.inline === "nearest" && gotOpts.behavior === "instant",
+      JSON.stringify({ r: r, gotOpts: gotOpts }));
+  }
+  {
+    const body = resetDoc();
+    const late = new El("div", { id: "late" });
+    late._rects = [{ left: 10, top: 100, width: 50, height: 20 }];
+    setTimeout(function () { body.appendChild(late); }, 80);
+    let ok = false, detail = "";
+    try {
+      const r = await ga.scrollIntoView("#late", { timeoutMs: 1500, intervalMs: 20 });
+      const miss = await catchInfo(function () { return ga.scrollIntoView("#never", { timeoutMs: 120, intervalMs: 20 }); });
+      ok = r.ok === true && r.in_viewport === true && isErr(miss, /auto-wait/, "transient");
+      detail = JSON.stringify({ r: r, miss: miss.kind + "/" + miss.code + ": " + miss.message });
+    } catch (e) {
+      detail = "threw " + (e.kind || "") + "/" + (e.code || "") + ": " + e.message;
+    }
+    rec("scroll_gate_waits_for_element", ok, detail);
+  }
+
+  // ---- hover ----
+  {
+    const body = resetDoc();
+    installCdp(sandbox);
+    const hv = new El("button", { id: "hv" });
+    body.appendChild(hv);
+    const r = await ga.hover("#hv");
+    const mouse = lastCdp(sandbox).filter(function (c) { return c.method === "Input.dispatchMouseEvent"; });
+    rec("hover_moves_dispatches_mousemoved_only",
+      r.ok === true && r.x === 60 && r.y === 20 && r.selector === "#hv" &&
+      sandbox.__cdpLog.length === 1 && sandbox.__cdpLog[0].length === 2 &&
+      mouse.length === 1 && mouse[0].params.type === "mouseMoved" &&
+      mouse[0].params.button === "none" && mouse[0].params.buttons === 0 &&
+      hv._clicks === 0 && !("dialogs" in r),
+      JSON.stringify({ r: r, mouse: mouse }));
+  }
+  {
+    const body = resetDoc();
+    installCdp(sandbox);
+    const ob = new El("button", { id: "ob" });
+    const ov = new El("div", { id: "ov" });
+    body.appendChild(ob);
+    body.appendChild(ov);
+    DOC._hit = [ov];
+    const cd = await catchInfo(function () { return ga.hover("#ob", { timeoutMs: 120, intervalMs: 20 }); });
+    DOC._hit = null;
+    rec("hover_obscured_retries_then_times_out",
+      isErr(cd, /obscured at center/, "transient") && /auto-wait: (\d+) attempt/.test(cd.message) &&
+      Number(/auto-wait: (\d+) attempt/.exec(cd.message)[1]) >= 2 && sandbox.__cdpLog.length === 0,
+      cd.kind + "/" + cd.code + ": " + cd.message);
+  }
+  {
+    const body = resetDoc();
+    installCdp(sandbox);
+    const ob = new El("button", { id: "ob" });
+    const ov = new El("div", { id: "ov" });
+    body.appendChild(ob);
+    body.appendChild(ov);
+    DOC._hit = [ov];
+    const r = await ga.hover("#ob", { force: true });
+    DOC._hit = null;
+    const mouse = lastCdp(sandbox).filter(function (c) { return c.method === "Input.dispatchMouseEvent"; });
+    rec("hover_force_skips_obscured",
+      r.ok === true && r.x === 60 && r.y === 20 && sandbox.__cdpLog.length === 1 && mouse.length === 1 && mouse[0].params.type === "mouseMoved",
+      JSON.stringify({ r: r, n: mouse.length }));
+  }
+
+  // ---- check / uncheck ----
+  {
+    const body = resetDoc();
+    let flips = 0;
+    const cb = new El("input", { type: "checkbox", id: "cb" });
+    cb.checked = false;
+    installCdp(sandbox, function (m, p) {
+      if (m === "Input.dispatchMouseEvent" && p.type === "mouseReleased") { flips += 1; cb.checked = !cb.checked; }
+    });
+    body.appendChild(cb);
+    const r = await ga.check("#cb");
+    rec("check_toggles_and_dispatches_once",
+      r.ok === true && r.checked === true && r.changed === true && r.state === "input" &&
+      cb.checked === true && flips === 1 && sandbox.__cdpLog.length === 1 && sandbox.__cdpLog[0].length === 4 &&
+      sandbox.__cdpLog[0][2].params.type === "mousePressed" && sandbox.__cdpLog[0][2].params.clickCount === 1,
+      JSON.stringify({ r: r, flips: flips }));
+  }
+  {
+    const body = resetDoc();
+    let flips = 0;
+    const cb = new El("input", { type: "checkbox", id: "cb" });
+    cb.checked = true;
+    installCdp(sandbox, function (m, p) {
+      if (m === "Input.dispatchMouseEvent" && p.type === "mouseReleased") { flips += 1; cb.checked = !cb.checked; }
+    });
+    body.appendChild(cb);
+    const r = await ga.check("#cb");
+    rec("check_noop_already_checked",
+      r.ok === true && r.checked === true && r.changed === false && r.state === "input" &&
+      flips === 0 && sandbox.__cdpLog.length === 0 && cb.checked === true,
+      JSON.stringify({ r: r, flips: flips }));
+  }
+  {
+    const body = resetDoc();
+    installCdp(sandbox);
+    const rb = new El("input", { type: "radio", id: "rb" });
+    rb.checked = true;
+    body.appendChild(rb);
+    const cd = await catchInfo(function () { return ga.uncheck("#rb"); });
+    rec("check_radio_cannot_uncheck",
+      isErr(cd, /cannot uncheck a radio/, "permanent", "cannot_uncheck_radio") && sandbox.__cdpLog.length === 0 && rb.checked === true,
+      cd.kind + "/" + cd.code + ": " + cd.message);
+  }
+  {
+    const body = resetDoc();
+    let rel = 0;
+    const ar = new El("div", { role: "checkbox", "aria-checked": "false", id: "aria" });
+    installCdp(sandbox, function (m, p) {
+      if (m === "Input.dispatchMouseEvent" && p.type === "mouseReleased") {
+        rel += 1;
+        if (ar.getAttribute("aria-checked") === "true") ar.setAttribute("aria-checked", "false");
+        else ar.setAttribute("aria-checked", "true");
+      }
+    });
+    body.appendChild(ar);
+    const r = await ga.check("#aria");
+    rec("check_aria_checkbox",
+      r.ok === true && r.state === "aria" && r.checked === true && r.changed === true &&
+      ar.getAttribute("aria-checked") === "true" && rel === 1,
+      JSON.stringify({ r: r, rel: rel, aria: ar.getAttribute("aria-checked") }));
+  }
+
+  // ---- force / no_rect ----
+  {
+    const body = resetDoc();
+    installCdp(sandbox);
+    const fb = new El("button", { id: "fb" });
+    fb.disabled = true;
+    const ov = new El("div", { id: "ov" });
+    body.appendChild(fb);
+    body.appendChild(ov);
+    DOC._hit = [ov];
+    const r = await ga.click("#fb", { force: true, trusted: false });
+    DOC._hit = null;
+    rec("click_force_skips_disabled_and_obscured",
+      r.ok === true && r.trusted === false && fb._clicks === 1 && sandbox.__cdpLog.length === 0,
+      JSON.stringify({ r: r, clicks: fb._clicks }));
+  }
+  {
+    const body = resetDoc();
+    installCdp(sandbox);
+    const nr = new El("button", { id: "nr" });
+    nr._rects = [];
+    body.appendChild(nr);
+    const cf = await catchInfo(function () { return ga.click("#nr", { force: true, trusted: false }); });
+    const cn = await catchInfo(function () { return ga.click("#nr", { trusted: false, timeoutMs: 60, intervalMs: 20 }); });
+    rec("click_force_missing_rect_no_rect",
+      isErr(cf, /no rect|zero size/, "permanent", "no_rect") &&
+      isErr(cn, /zero size or is not visible/, "transient") && nr._clicks === 0,
+      cf.kind + "/" + cf.code + ": " + cf.message + " || " + cn.kind + "/" + cn.code + ": " + cn.message);
+  }
+
+  // ---- press ----
+  {
+    resetDoc();
+    installCdp(sandbox);
+    const r = await ga.press("Control+a");
+    const dk = dkCalls(sandbox);
+    rec("press_ctrl_a_modifiers_mask_2_no_text",
+      r.ok === true && r.key === "Control+a" && r.modifiers === 2 && r.steps === 3 &&
+      lastCdp(sandbox)[0].method === "Emulation.setFocusEmulationEnabled" &&
+      dk.length === 2 && dk[0].params.type === "rawKeyDown" && dk[0].params.key === "a" && dk[0].params.code === "KeyA" &&
+      dk[0].params.windowsVirtualKeyCode === 65 && dk[0].params.modifiers === 2 && dk[0].params.text === undefined &&
+      dk[1].params.type === "keyUp" && dk[1].params.modifiers === 2 && dk[1].params.text === undefined,
+      JSON.stringify({ r: r, dk: dk.map(function (c) { return c.params; }) }));
+  }
+  {
+    resetDoc();
+    installCdp(sandbox);
+    const r = await ga.press("Shift+Tab");
+    const dk = dkCalls(sandbox);
+    rec("press_shift_tab_mask_8",
+      r.ok === true && r.key === "Shift+Tab" && r.modifiers === 8 && r.steps === 3 &&
+      dk.length === 2 && dk[0].params.type === "rawKeyDown" && dk[0].params.key === "Tab" && dk[0].params.code === "Tab" &&
+      dk[0].params.windowsVirtualKeyCode === 9 && dk[0].params.modifiers === 8 && dk[0].params.text === undefined &&
+      dk[1].params.type === "keyUp" && dk[1].params.modifiers === 8,
+      JSON.stringify({ r: r, dk: dk.map(function (c) { return c.params; }) }));
+  }
+  {
+    resetDoc();
+    installCdp(sandbox);
+    const r = await ga.press("Enter");
+    const dk = dkCalls(sandbox);
+    rec("press_enter_matches_legacy_calls",
+      r.ok === true && r.key === "Enter" && r.modifiers === 0 && r.steps === 4 &&
+      dk.length === 3 && dk[0].params.type === "rawKeyDown" && dk[0].params.key === "Enter" &&
+      dk[0].params.code === "Enter" && dk[0].params.windowsVirtualKeyCode === 13 && dk[0].params.text === undefined &&
+      dk[1].params.type === "keyDown" && dk[1].params.text === "\r" && dk[1].params.unmodifiedText === "\r" &&
+      dk[2].params.type === "keyUp" && dk[2].params.key === "Enter" &&
+      dk.every(function (c) { return c.params.modifiers === undefined; }),
+      JSON.stringify({ r: r, dk: dk.map(function (c) { return c.params; }) }));
+  }
+  {
+    resetDoc();
+    installCdp(sandbox);
+    const r = await ga.press("ctrl+return");
+    const dk = dkCalls(sandbox);
+    rec("press_alias_ctrl_return",
+      r.ok === true && r.key === "Control+Enter" && r.modifiers === 2 && r.steps === 3 &&
+      dk.length === 2 && dk[0].params.type === "rawKeyDown" && dk[0].params.key === "Enter" &&
+      dk[0].params.code === "Enter" && dk[0].params.windowsVirtualKeyCode === 13 && dk[0].params.modifiers === 2,
+      JSON.stringify({ r: r, dk: dk.map(function (c) { return c.params; }) }));
+  }
+  {
+    const c1 = await catchInfo(function () { return ga.press(""); });
+    const c2 = await catchInfo(function () { return ga.press("Control+"); });
+    const c3 = await catchInfo(function () { return ga.press("a+Control"); });
+    const c4 = await catchInfo(function () { return ga.press("Control+Control+a"); });
+    const c5 = await catchInfo(function () { return ga.press("Control+Shift"); });
+    rec("press_bad_combo_errors",
+      isErr(c1, /non-empty string/, "permanent", "bad_combo") &&
+      isErr(c2, /bad key combo|empty/i, "permanent", "bad_combo") &&
+      isErr(c3, /must be the last segment/, "permanent", "bad_combo") &&
+      isErr(c4, /duplicate modifier/, "permanent", "bad_combo") &&
+      isErr(c5, /modifier cannot be the final key/, "permanent", "bad_combo"),
+      [c1, c2, c3, c4, c5].map(function (c) { return c.kind + "/" + c.code + ":" + c.message; }).join(" | "));
+  }
+  {
+    const c1 = await catchInfo(function () { return ga.press("Control+NotAKey"); });
+    const c2 = await catchInfo(function () { return ga.press("NotAKey"); });
+    const c3 = await catchInfo(function () { return ga.press("Hyper+a"); });
+    rec("press_unknown_key_errors",
+      isErr(c1, /key not allowed: NotAKey/, "permanent", "key_not_allowed") &&
+      isErr(c2, /key not allowed: NotAKey/, "permanent", "key_not_allowed") &&
+      isErr(c3, /not allowed/i, "permanent"),
+      [c1, c2, c3].map(function (c) { return c.kind + "/" + c.code + ":" + c.message; }).join(" | "));
+  }
+  {
+    resetDoc();
+    installCdp(sandbox);
+    const r1 = await ga.press("plus");
+    const d1 = dkCalls(sandbox);
+    const r2 = await ga.press("Control+Plus");
+    const d2 = dkCalls(sandbox);
+    rec("press_plus_key",
+      r1.ok === true && r1.key === "Plus" && r1.modifiers === 0 && r1.steps === 4 && d1.length === 3 &&
+      d1[0].params.key === "+" && d1[0].params.code === "Equal" && d1[0].params.windowsVirtualKeyCode === 187 &&
+      d1[1].params.type === "keyDown" && d1[1].params.text === "+" &&
+      r2.ok === true && r2.key === "Control+Plus" && r2.modifiers === 2 && r2.steps === 3 && d2.length === 2 &&
+      d2[0].params.key === "+" && d2[0].params.code === "Equal" && d2[0].params.modifiers === 2,
+      JSON.stringify({ r1: r1, r2: r2, d1: d1.map(function (c) { return c.params; }) }));
+  }
+
+  // ---- dialogs ----
+  {
+    delete sandbox.__gaDialogs;
+    const r = await ga.dialogs();
+    rec("dialogs_missing_shim_installed_false",
+      r.ok === true && r.installed === false && r.policy === null && r.seq === 0 &&
+      Array.isArray(r.events) && r.events.length === 0 && typeof r.hint === "string" && /shim/i.test(r.hint),
+      JSON.stringify(r));
+  }
+  {
+    resetDoc();
+    sandbox.__gaSession.dialogs = { seq: 0 };
+    const shim = makeDialogShim(sandbox);
+    shim.push({ type: "alert", message: "hello", action: "accepted", return_value: true });
+    shim.push({ type: "confirm", message: "sure?", action: "accepted", return_value: true });
+    const r1 = await ga.dialogs();
+    const r2 = await ga.dialogs();
+    const r3 = await ga.dialogs({ all: true });
+    shim.push({ type: "prompt", message: "name?", action: "accepted", return_value: true, prompt_text: "bob" });
+    const r4 = await ga.dialogs();
+    const r5 = await ga.dialogs({ since: 1 });
+    const seqs = function (r) { return r.events.map(function (e) { return e.seq; }).join(","); };
+    rec("dialogs_default_cursor_no_duplicates",
+      r1.ok === true && r1.installed === true && seqs(r1) === "1,2" && r1.seq === 2 && r1.policy.confirm === "accept" &&
+      r2.ok === true && r2.events.length === 0 && r2.seq === 2 &&
+      seqs(r3) === "1,2" && seqs(r4) === "3" && r4.seq === 3 &&
+      seqs(r5) === "2,3" && sandbox.__gaSession.dialogs.seq === 3,
+      JSON.stringify({ s1: seqs(r1), s2: seqs(r2), s3: seqs(r3), s4: seqs(r4), s5: seqs(r5), cur: sandbox.__gaSession.dialogs.seq }));
+  }
+  {
+    resetDoc();
+    sandbox.__gaSession.dialogs = { seq: 0 };
+    const shim = makeDialogShim(sandbox);
+    const r = await ga.dialogs({ policy: { confirm: "dismiss" } });
+    const sent = shim.ops.filter(function (o) { return o.op === "policy"; })[0];
+    rec("dialogs_policy_confirm_dismiss",
+      r.ok === true && r.installed === true && r.policy.confirm === "dismiss" && r.policy.alert === "accept" &&
+      r.seq === 0 && r.events.length === 0 && shim.policy.confirm === "dismiss" &&
+      !!(sent && sent.policy && sent.policy.confirm === "dismiss"),
+      JSON.stringify({ r: r, ops: shim.ops }));
+  }
+  {
+    resetDoc();
+    sandbox.__gaSession.dialogs = { seq: 0 };
+    const shim = makeDialogShim(sandbox);
+    installCdp(sandbox);
+    const del = new El("button", { id: "del" });
+    del.click = function () { this._clicks += 1; shim.push({ type: "confirm", message: "确定删除?", action: "accepted", return_value: true }); };
+    DOC.body.appendChild(del);
+    const r1 = await ga.click("#del", { trusted: false });
+    const after1 = await ga.dialogs();
+    resetDoc();
+    const noop = new El("button", { id: "noop" });
+    DOC.body.appendChild(noop);
+    const r2 = await ga.click("#noop", { trusted: false });
+    rec("action_result_includes_dialogs_once",
+      r1.ok === true && Array.isArray(r1.dialogs) && r1.dialogs.length === 1 &&
+      r1.dialogs[0].type === "confirm" && r1.dialogs[0].message === "确定删除?" &&
+      r1.dialogs[0].action === "accepted" && r1.dialogs[0].return_value === true &&
+      sandbox.__gaSession.dialogs.seq === 1 && after1.events.length === 0 &&
+      r2.ok === true && !("dialogs" in r2),
+      JSON.stringify({ r1d: r1.dialogs, seq: sandbox.__gaSession.dialogs.seq, r2: r2 }));
+  }
+  {
+    resetDoc();
+    // missing shim: helper validates policy itself -> permanent bad_policy
+    delete sandbox.__gaDialogs;
+    const c1 = await catchInfo(function () { return ga.dialogs({ policy: { confirm: "maybe" } }); });
+    const c2 = await catchInfo(function () { return ga.dialogs({ policy: { prompt: "x" } }); });
+    sandbox.__gaSession.dialogs = { seq: 0 };
+    const shim = makeDialogShim(sandbox);
+    shim.rejectPolicy = true;
+    const c3 = await catchInfo(function () { return ga.dialogs({ policy: { confirm: "dismiss" } }); });
+    rec("bad_policy_permanent",
+      isErr(c1, /invalid dialog policy confirm/, "permanent", "bad_policy") &&
+      isErr(c2, /invalid dialog policy prompt/, "permanent", "bad_policy") &&
+      isErr(c3, /policy|reject/i, "permanent", "bad_policy"),
+      [c1, c2, c3].map(function (c) { return c.kind + "/" + c.code + ":" + c.message; }).join(" | "));
+  }
+
+  // ---- setFiles ----
+  {
+    const body = resetDoc();
+    installCdp(sandbox);
+    const f = new El("input", { type: "file", id: "f" });
+    body.appendChild(f);
+    const many = []; for (let i = 0; i < 11; i++) many.push("C:\\data\\f" + i + ".txt");
+    const c1 = await catchInfo(function () { return ga.setFiles("#f", []); });
+    const c2 = await catchInfo(function () { return ga.setFiles("#f", "C:\\data\\a.txt"); });
+    const c3 = await catchInfo(function () { return ga.setFiles("#f", many); });
+    const c4 = await catchInfo(function () { return ga.setFiles("#f", ["relative.txt"]); });
+    const c5 = await catchInfo(function () { return ga.setFiles("#f", ["C:\\data\\bad\nname.txt"]); });
+    const c6 = await catchInfo(function () { return ga.setFiles("#f", [123]); });
+    rec("setfiles_bad_args_and_not_absolute",
+      isErr(c1, /paths must be an array/, "permanent", "bad_args") &&
+      isErr(c2, /paths must be an array/, "permanent", "bad_args") &&
+      isErr(c3, /paths must be an array/, "permanent", "bad_args") &&
+      isErr(c4, /path must be absolute/, "permanent", "not_absolute") &&
+      isErr(c5, /path must be absolute/, "permanent", "not_absolute") &&
+      isErr(c6, /paths must be an array|must be a string/i, "permanent", "bad_args") &&
+      sandbox.__cdpLog.length === 0,
+      [c1, c2, c3, c4, c5, c6].map(function (c) { return c.kind + "/" + c.code + ":" + c.message; }).join(" | "));
+  }
+  {
+    const body = resetDoc();
+    installCdp(sandbox);
+    const f = new El("input", { type: "file", id: "f" });
+    body.appendChild(f);
+    const c1 = await catchInfo(function () { return ga.setFiles("@e1", ["C:\\data\\demo.txt"]); });
+    const c2 = await catchInfo(function () { return ga.setFiles("e1", ["C:\\data\\demo.txt"]); });
+    const c3 = await catchInfo(function () { return ga.setFiles("[ref=e1]", ["C:\\data\\demo.txt"]); });
+    const c4 = await catchInfo(function () { return ga.setFiles('@e2', ["C:\\data\\demo.txt"]); });
+    rec("setfiles_ref_rejected",
+      isErr(c1, /does not support ref selectors/, "permanent", "ref_not_supported") &&
+      isErr(c2, /does not support ref selectors/, "permanent", "ref_not_supported") &&
+      isErr(c3, /does not support ref selectors/, "permanent", "ref_not_supported") &&
+      isErr(c4, /does not support ref selectors/, "permanent", "ref_not_supported") &&
+      sandbox.__cdpLog.length === 0,
+      [c1, c2, c3, c4].map(function (c) { return c.kind + "/" + c.code + ":" + c.message; }).join(" | "));
+  }
+  {
+    const body = resetDoc();
+    installCdp(sandbox);
+    const tx = new El("div", { id: "txt" });
+    const inp = new El("input", { id: "tx", type: "text" });
+    const empty = new El("input", { id: "nt" });
+    body.appendChild(tx);
+    body.appendChild(inp);
+    body.appendChild(empty);
+    const c1 = await catchInfo(function () { return ga.setFiles("#txt", ["C:\\data\\demo.txt"]); });
+    const c2 = await catchInfo(function () { return ga.setFiles("#tx", ["C:\\data\\demo.txt"]); });
+    const c3 = await catchInfo(function () { return ga.setFiles("#nt", ["C:\\data\\demo.txt"]); });
+    rec("setfiles_non_input_no_file_input",
+      isErr(c1, /not a file input/, "permanent", "no_file_input") &&
+      isErr(c2, /not a file input \(type=text\)/, "permanent", "no_file_input") &&
+      isErr(c3, /not a file input/, "permanent", "no_file_input") &&
+      sandbox.__cdpLog.length === 0,
+      [c1, c2, c3].map(function (c) { return c.kind + "/" + c.code + ":" + c.message; }).join(" | "));
+  }
+  {
+    const body = resetDoc();
+    installCdp(sandbox);
+    const f = new El("input", { type: "file", id: "f" });
+    body.appendChild(f);
+    const r = await ga.setFiles("#f", ["C:\\data\\demo.txt"]);
+    const log = sandbox.__cdpLog;
+    const calls = log[0] || [];
+    rec("setfiles_batch_calls_exact_three_with_refs",
+      r.ok === true && log.length === 1 && calls.length === 3 &&
+      calls[0].method === "DOM.getDocument" &&
+      calls[1].method === "DOM.querySelector" && calls[1].params.nodeId === "$0.root.nodeId" && calls[1].params.selector === "#f" &&
+      calls[2].method === "DOM.setFileInputFiles" && calls[2].params.nodeId === "$1.nodeId" &&
+      Array.isArray(calls[2].params.files) && calls[2].params.files.length === 1 && calls[2].params.files[0] === "C:\\data\\demo.txt",
+      JSON.stringify({ r: r, calls: calls }));
+  }
+  {
+    const body = resetDoc();
+    const f = new El("input", { type: "file", id: "f" });
+    f.hidden = true;
+    body.appendChild(f);
+    installCdp(sandbox, function (m, p) {
+      if (m === "DOM.setFileInputFiles") {
+        f.files = (p.files || []).map(function (x, i) {
+          const nm = String(x).split(/[\\/]/).pop();
+          return { name: nm, size: 11 + i, lastModified: 1700000000000 + i, type: "text/plain" };
+        });
+      }
+    });
+    const r = await ga.setFiles("#f", ["C:\\data\\demo.txt"]);
+    const r2 = await ga.setFiles("#f", ["C:\\data\\a.txt", "C:\\data\\b.pdf"]);
+    rec("setfiles_success_reads_files",
+      r.ok === true && r.selector === "#f" && r.count === 1 && r.files.length === 1 &&
+      r.files[0].name === "demo.txt" && r.files[0].size === 11 &&
+      r.files[0].lastModified === 1700000000000 && r.files[0].type === "text/plain" &&
+      r2.ok === true && r2.count === 2 && r2.files[0].name === "a.txt" && r2.files[1].name === "b.pdf",
+      JSON.stringify({ r: r, r2: r2 }));
+  }
+
+
+function fEl(doc, tag, attrs) {
+  const el = new El(tag, attrs);
+  el.ownerDocument = doc;
+  Object.defineProperty(el, "isConnected", { get() { return true; } });
+  return el;
+}
+function makeFrameDoc(frameEl) {
+  const doc = {
+    nodeType: 9, childNodes: [], _hit: null, body: null, documentElement: null, defaultView: null,
+    appendChild(n) { if (n.parentNode) n.parentNode.removeChild(n); n.parentNode = this; this.childNodes.push(n); return n; },
+    removeChild(n) { const i = this.childNodes.indexOf(n); if (i >= 0) this.childNodes.splice(i, 1); n.parentNode = null; },
+    querySelectorAll(sel) { return qsa(this, sel); },
+    querySelector(sel) { return qsa(this, sel)[0] || null; },
+    getElementById(id) { return walkLight(this, []).find(e => e.id === id) || null; },
+    elementsFromPoint(x, y) { if (doc._hit) return doc._hit; const h = geoHit(this, x, y); return h ? [h] : []; }
+  };
+  const html = fEl(doc, "html");
+  const body = fEl(doc, "body");
+  html.appendChild(body); doc.appendChild(html); doc.documentElement = html; doc.body = body;
+  const win = {
+    document: doc, frameElement: frameEl, innerWidth: 300, innerHeight: 200,
+    getComputedStyle(el) { return el && el._style ? el._style : { display: "block", visibility: "visible" }; },
+    Event: function (type, init) { this.type = type; this.bubbles = !!(init && init.bubbles); },
+    HTMLInputElement: { prototype: {} }, HTMLTextAreaElement: { prototype: {} }
+  };
+  doc.defaultView = win;
+  frameEl.contentDocument = doc;
+  frameEl.contentWindow = win;
+  return { doc, body, win };
+}
+
+async function runFrameTests() {
+  {
+    const body = resetDoc();
+    installCdp(sandbox);
+    const head = new El("h1", { id: "h1" }); head.appendChild(mkText("Checkout"));
+    const fr = new El("iframe", { id: "pay", title: "Pay", src: "/pay" });
+    fr._rects = [{ left: 200, top: 100, width: 300, height: 200 }];
+    const fd = makeFrameDoc(fr);
+    const fbtn = fEl(fd.doc, "button", { id: "fbtn" });
+    fbtn._rects = [{ left: 50, top: 40, width: 100, height: 20 }];
+    fbtn.appendChild(mkText("Pay Now"));
+    const femail = fEl(fd.doc, "input", { id: "femail", type: "email", placeholder: "you@x", "aria-labelledby": "flbl" });
+    femail._rects = [{ left: 50, top: 80, width: 100, height: 20 }];
+    const flbl = fEl(fd.doc, "span", { id: "flbl" }); flbl.appendChild(mkText("Email"));
+    fd.body.appendChild(fbtn); fd.body.appendChild(femail); fd.body.appendChild(flbl);
+    const dupTop = new El("input", { id: "dup", type: "text" });
+    const dupFrm = fEl(fd.doc, "input", { id: "dup", type: "text" });
+    fd.body.appendChild(dupFrm);
+    body.appendChild(head); body.appendChild(fr); body.appendChild(dupTop);
+
+    const snap = ga.snapshot();
+    const lines = snap.snapshot.split("\n");
+    const payLine = lines.find(l => l.indexOf('iframe "Pay"') >= 0) || "";
+    const btnLine = lines.find(l => l.indexOf('button "Pay Now"') >= 0) || "";
+    const emailLine = lines.find(l => l.indexOf('textbox "Email"') >= 0) || "";
+    rec("frame01_snapshot_merges_same_origin_iframe",
+      payLine.indexOf("same-origin") >= 0 && payLine.indexOf('src="/pay"') >= 0 &&
+      btnLine.length > 0 && emailLine.length > 0 &&
+      snap.frames && snap.frames.sameOrigin === 1 && snap.frames.crossOrigin === 0,
+      JSON.stringify({ payLine, btnLine, emailLine, frames: snap.frames }));
+
+    const m = /\[ref=(e\d+)\]/.exec(btnLine);
+    const rClick = m ? await ga.click("@" + m[1], { trusted: true }) : null;
+    const mouse = lastCdp(sandbox).filter(c => c.method === "Input.dispatchMouseEvent");
+    rec("frame02_click_ref_in_frame_uses_top_coords",
+      !!m && rClick && rClick.ok === true && mouse.length >= 1 &&
+      mouse[0].params.x === 300 && mouse[0].params.y === 150,
+      JSON.stringify({ ref: m && m[1], rClick, mouse: mouse[0] && mouse[0].params }));
+
+    const rType = await ga.type("#femail", "a@b.c", { trusted: false });
+    const rTypeT = await ga.type("#femail", "z@y.c", { trusted: true });
+    const ins = lastCdp(sandbox).filter(c => c.method === "Input.insertText");
+    rec("frame03_type_in_frame_both_modes",
+      rType.ok === true && femail.value === "a@b.c" &&
+      rTypeT.ok === true && ins.length === 1 && ins[0].params.text === "z@y.c",
+      JSON.stringify({ rType, rTypeT, ins: ins[0] && ins[0].params }));
+
+    const vt = ga.verify({ type: "text_contains", value: "Pay Now" });
+    const sc = await ga.scrollIntoView("#fbtn");
+    const cScoped = await catchInfo(function () { return ga.snapshot({ scope: "#far" }); });
+    const scoped = ga.snapshot({ scope: "#pay" });
+    rec("frame04_verify_text_scroll_and_scoped_snapshot",
+      vt === true && sc.ok === true && sc.in_viewport === true &&
+      sc.rect.x === 250 && sc.rect.y === 140 && sc.viewport.width === 1024 &&
+      scoped.snapshot.indexOf('button "Pay Now"') >= 0 && scoped.scope === "#pay",
+      JSON.stringify({ vt, sc, scopedFirst: scoped.snapshot.split("\n")[0] }));
+
+    const cDup = await catchInfo(function () { return ga.click("#dup", { trusted: false }); });
+    rec("frame05_selector_spanning_docs_hint",
+      isErr(cDup, /matched 2/, "permanent") && /same-origin iframe/.test(cDup.message),
+      cDup.kind + "/" + cDup.code + ":" + cDup.message);
+
+    const ffile = fEl(fd.doc, "input", { id: "ffile", type: "file" });
+    fd.body.appendChild(ffile);
+    const cSf = await catchInfo(function () { return ga.setFiles("#ffile", ["C:\\data\\demo.txt"]); });
+    rec("frame06_setfiles_in_iframe_rejected",
+      isErr(cSf, /inside a same-origin iframe/, "permanent", "frame_not_supported"),
+      cSf.kind + "/" + cSf.code + ":" + cSf.message);
+  }
+  {
+    const body = resetDoc();
+    installCdp(sandbox);
+    const fr = new El("iframe", { id: "pay2", title: "Pay" });
+    fr._rects = [{ left: 200, top: 100, width: 300, height: 200 }];
+    const fd = makeFrameDoc(fr);
+    const fbtn = fEl(fd.doc, "button", { id: "fbtn2" });
+    fbtn._rects = [{ left: 50, top: 40, width: 100, height: 20 }];
+    fbtn.appendChild(mkText("Pay"));
+    fd.body.appendChild(fbtn);
+    body.appendChild(fr);
+    const overlay = new El("div", { id: "ov-top" });
+    overlay._rects = [{ left: 0, top: 0, width: 1024, height: 768 }];
+    body.appendChild(overlay);
+    const c1 = await catchInfo(function () { return ga.click("#fbtn2", { trusted: true, timeoutMs: 40, intervalMs: 10 }); });
+    rec("frame07_top_overlay_obscures_frame_target",
+      isErr(c1, /obscured at center \(300,150\) by div#ov-top/, "transient"),
+      c1.kind + "/" + c1.code + ":" + c1.message);
+
+    body.removeChild(overlay);
+    const inOv = fEl(fd.doc, "div", { id: "ov-in" });
+    inOv._rects = [{ left: 0, top: 0, width: 300, height: 200 }];
+    fd.body.appendChild(inOv);
+    const c2 = await catchInfo(function () { return ga.click("#fbtn2", { trusted: true, timeoutMs: 40, intervalMs: 10 }); });
+    const rForce = await ga.click("#fbtn2", { trusted: true, force: true });
+    const mouse = lastCdp(sandbox).filter(c => c.method === "Input.dispatchMouseEvent");
+    rec("frame08_inner_overlay_obscures_and_force_bypasses",
+      isErr(c2, /obscured at center \(300,150\) by div#ov-in/, "transient") &&
+      rForce.ok === true && mouse.length >= 1 && mouse[0].params.x === 300 && mouse[0].params.y === 150,
+      c2.message + " | force=" + JSON.stringify(rForce) + " mouse=" + JSON.stringify(mouse[0] && mouse[0].params));
+  }
+  {
+    const body = resetDoc();
+    installCdp(sandbox);
+    const ad = new El("iframe", { id: "ad", title: "Ad", src: "https://ads.example/x" });
+    ad._rects = [{ left: 600, top: 300, width: 300, height: 200 }];
+    body.appendChild(ad);
+    const snap = ga.snapshot();
+    const adLine = snap.snapshot.split("\n").find(l => l.indexOf('iframe "Ad"') >= 0) || "";
+    const am = /\[ref=(e\d+)\]/.exec(adLine);
+    const cClick = am ? await catchInfo(function () { return ga.click("@" + am[1], { trusted: false }); })
+                      : { thrown: false, message: "no ref", kind: "", code: "" };
+    const cScope = await catchInfo(function () { return ga.snapshot({ scope: "#ad" }); });
+    const cMiss = await catchInfo(function () { return ga.click("#nothing", { trusted: false, timeoutMs: 40, intervalMs: 10 }); });
+    rec("frame09_cross_origin_marker_and_errors",
+      adLine.indexOf("cross-origin") >= 0 && adLine.indexOf("https://ads.example/x") >= 0 &&
+      snap.frames && snap.frames.crossOrigin === 1 && snap.frames.sameOrigin === 0 &&
+      isErr(cClick, /cross-origin iframe/, "permanent", "cross_origin_iframe") &&
+      isErr(cScope, /cross-origin iframe/, "permanent", "cross_origin_iframe") &&
+      isErr(cMiss, /cross-origin iframe\(s\) are not searchable/, "transient"),
+      JSON.stringify({ adLine, cClick: cClick.message, cScope: cScope.message, cMiss: cMiss.message }));
+  }
+}
+  await (async function runNestedFrameTest() {
+    const body = resetDoc();
+    installCdp(sandbox);
+    const outer = new El("iframe", { id: "outer", title: "Outer", src: "/outer" });
+    outer._rects = [{ left: 100, top: 100, width: 400, height: 300 }];
+    const od = makeFrameDoc(outer);
+    const inner = fEl(od.doc, "iframe", { id: "inner", title: "Inner", src: "/inner" });
+    inner._rects = [{ left: 50, top: 50, width: 200, height: 150 }];
+    const idoc = makeFrameDoc(inner);
+    const deep = fEl(idoc.doc, "button", { id: "deep" });
+    deep._rects = [{ left: 10, top: 0, width: 80, height: 20 }];
+    deep.appendChild(mkText("Deep Pay"));
+    idoc.body.appendChild(deep);
+    od.body.appendChild(inner);
+    body.appendChild(outer);
+    const snap = ga.snapshot();
+    const lines = snap.snapshot.split("\n");
+    const deepLine = lines.find(l => l.indexOf('button "Deep Pay"') >= 0) || "";
+    const dm = /\[ref=(e\d+)\]/.exec(deepLine);
+    const rClick = dm ? await ga.click("@" + dm[1], { trusted: true }) : null;
+    const mouse = lastCdp(sandbox).filter(c => c.method === "Input.dispatchMouseEvent");
+    const vt = ga.verify({ type: "text_contains", value: "Deep Pay" });
+    rec("frame10_nested_same_origin_frames_offsets",
+      snap.frames && snap.frames.sameOrigin === 2 && snap.frames.crossOrigin === 0 &&
+      !!dm && rClick && rClick.ok === true && vt === true &&
+      mouse.length >= 1 && mouse[0].params.x === 200 && mouse[0].params.y === 160,
+      JSON.stringify({ frames: snap.frames, deepLine, rClick, mouse: mouse[0] && mouse[0].params, vt }));
+  })();
+  await runFrameTests();
+
   const failed = results.filter(r => !r.pass);
   console.log(JSON.stringify({ total: results.length, failed: failed.length, failed_items: failed, results }, null, 1));
   process.exit(failed.length ? 1 : 0);

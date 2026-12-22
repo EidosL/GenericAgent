@@ -20,6 +20,7 @@ async function handleExtMessage(msg, sender) {
   if (msg.cmd === 'cookies') return await handleCookies(msg, sender);
   if (msg.cmd === 'cdp') return await handleCDP(msg, sender);
   if (msg.cmd === 'batch') return await handleBatch(msg, sender);
+  if (msg.cmd === 'downloads') return await handleDownloads(msg, sender);
   if (msg.cmd === 'tabs') {
     try {
       if (msg.method === 'create') {
@@ -77,6 +78,81 @@ async function handleExtMessage(msg, sender) {
     } catch (e) { return { ok: false, error: e.message }; }
   }
   return { ok: false, error: 'Unknown cmd: ' + msg.cmd };
+}
+
+function isoSince(since) {
+  if (typeof since === 'number') {
+    if (!Number.isFinite(since)) return null;
+    const d = new Date(since);
+    return Number.isNaN(d.getTime()) ? null : d.toISOString();
+  }
+  if (typeof since === 'string') {
+    const s = since.trim();
+    if (!s) return null;
+    const t = /^\d+$/.test(s) ? Number(s) : Date.parse(s);
+    if (!Number.isFinite(t)) return null;
+    const d = new Date(t);
+    return Number.isNaN(d.getTime()) ? null : d.toISOString();
+  }
+  return null;
+}
+
+function normalizeDownload(d) {
+  if (!d || typeof d !== 'object') return null;
+  let state = d.state || '';
+  if (state === 'in_progress' || state === 'inProgress') state = 'inProgress';
+  const out = {
+    id: d.id,
+    filename: typeof d.filename === 'string' ? d.filename : '',
+    url: d.url || d.finalUrl || '',
+    state: state,
+    bytesReceived: typeof d.bytesReceived === 'number' ? d.bytesReceived : 0,
+    totalBytes: typeof d.totalBytes === 'number' ? d.totalBytes : 0,
+    mime: typeof d.mime === 'string' ? d.mime : '',
+    startTime: d.startTime
+  };
+  if (d.endTime) out.endTime = d.endTime;
+  if (d.error) out.error = d.error;
+  return out;
+}
+
+async function handleDownloads(msg, sender) {
+  const api = (typeof chrome !== 'undefined' && chrome.downloads) ? chrome.downloads : null;
+  if (!api) return { ok: false, error: 'downloads API unavailable: reload extension' };
+  const method = msg.method || 'poll';
+  try {
+    if (method === 'poll') {
+      let limit = Number(msg.limit);
+      if (!Number.isFinite(limit)) limit = 10;
+      limit = Math.min(50, Math.max(1, Math.floor(limit)));
+      const query = { limit: limit, orderBy: ['-startTime'] };
+      const startedAfter = isoSince(msg.since);
+      if (startedAfter) query.startedAfter = startedAfter;
+      if (msg.state !== undefined && msg.state !== null && msg.state !== '') {
+        const raw = String(msg.state).toLowerCase().replace(/[_\s-]/g, '');
+        const map = { inprogress: 'in_progress', complete: 'complete', interrupted: 'interrupted' };
+        if (!map[raw]) return { ok: false, error: 'invalid state: ' + msg.state };
+        query.state = map[raw];
+      }
+      const items = await api.search(query);
+      return { ok: true, downloads: (Array.isArray(items) ? items : []).map(normalizeDownload).filter(Boolean) };
+    }
+    if (method === 'get') {
+      const id = Number(msg.id);
+      if (!Number.isInteger(id)) return { ok: false, error: 'invalid id' };
+      const items = await api.search({ id: id });
+      return { ok: true, download: (Array.isArray(items) && items.length) ? normalizeDownload(items[0]) : null };
+    }
+    if (method === 'cancel') {
+      const id = Number(msg.id);
+      if (!Number.isInteger(id)) return { ok: false, error: 'invalid id' };
+      await api.cancel(id);
+      return { ok: true };
+    }
+    return { ok: false, error: 'Unknown method: ' + msg.method };
+  } catch (e) {
+    return { ok: false, error: (e && e.message) ? e.message : String(e) };
+  }
 }
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {

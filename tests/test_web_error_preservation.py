@@ -93,7 +93,12 @@ def test_semantic_snapshot_success_passes_opts_and_marks_status():
 
     class CaptureDriver(ReturningDriver):
         def execute_js(self, script, **kw):
-            captured["script"] = script
+            try:
+                _env = json.loads(script)
+            except Exception:
+                _env = None
+            if not (isinstance(_env, dict) and _env.get("cmd") == "downloads"):
+                captured["script"] = script
             return {"data": {
                 "ok": True, "version": 3, "scope": "#box", "includeText": False,
                 "snapshot": '- button "Go" [ref=e1]', "refs": 1, "nodes": 1,

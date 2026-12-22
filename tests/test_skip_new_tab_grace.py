@@ -232,13 +232,22 @@ def test_call_sites_use_helper():
     print('PASS (c2) baseline/settle/get_temp_texts/get_main_block all via helper')
 
 
+def _is_downloads_poll(script):
+    try:
+        obj = json.loads(script)
+    except Exception:
+        return False
+    return isinstance(obj, dict) and obj.get('cmd') == 'downloads'
+
+
 def test_execute_js_rich_user_script_gets_helper_prelude():
     d = RecDriver()
     rr = simphtml.execute_js_rich('return 42', d, no_monitor=True)
     assert rr.get('status') == 'success' and rr.get('js_return') == 42
-    assert len(d.calls) == 1, d.calls
-    assert d.calls[0][0] == simphtml._GA_HELPERS_JS + '\nreturn 42'
-    assert d.calls[0][1] is False, 'user-script RPC must NOT take the fast path'
+    calls = [c for c in d.calls if not _is_downloads_poll(c[0])]
+    assert len(calls) == 1, d.calls
+    assert calls[0][0] == simphtml._GA_HELPERS_JS + '\nreturn 42'
+    assert calls[0][1] is False, 'user-script RPC must NOT take the fast path'
     print('PASS (c3) execute_js_rich(no_monitor): single RPC = helper prelude + user script')
 
 

@@ -12,7 +12,8 @@
     "alarms",
     "declarativeNetRequest",
     "management",
-    "contentSettings"
+    "contentSettings",
+    "downloads"
   ],
   "host_permissions": ["<all_urls>"],
   "background": {
