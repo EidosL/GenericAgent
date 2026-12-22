@@ -148,7 +148,7 @@ def _question_terms(question: str) -> list[tuple[str, float]]:
     return [(t, s) for t, s in ranked]
 
 
-def _auto_retrieval(store, question: str, label: str, budget: int) -> str:
+def _auto_retrieval(store, question: str, label: str, budget: int, body_text: str = "") -> str:
     """针对当前用户问题，在刚入库的 source 内自动找 2-4 个最相关片段（<= budget 字节）。"""
     if budget < 300 or not question:
         return ""
@@ -157,12 +157,14 @@ def _auto_retrieval(store, question: str, label: str, budget: int) -> str:
     if not ranked:
         return ""
     terms = [t for t, _ in ranked]
+    body_low = body_text.lower() if body_text else None
     keep = set(t.lower() for t in terms)
     snippets: list[str] = []
     used_terms: list[str] = []
     for t in terms[:AUTO_QUERIES]:
+        allow_tri = True if body_low is None else (len(t) >= 3 and t.lower() in body_low)
         try:
-            rows = store.search_terms([t], labels=[label], limit=1)
+            rows = store.search_terms([t], labels=[label], limit=1, allow_tri=allow_tri)
         except Exception:
             rows = []
         if not rows:
@@ -174,12 +176,14 @@ def _auto_retrieval(store, question: str, label: str, budget: int) -> str:
         snippets.append(f'Query "{t}" -> [{label} #{ord_}] {snip}')
     if not snippets:
         # 兜底：整问 AND/OR 检索
+        fb_terms = terms[:12]
+        allow_tri = True if body_low is None else any(len(x) >= 3 and x.lower() in body_low for x in fb_terms)
         try:
-            rows = store.search_terms(terms[:12], labels=[label], limit=2)
+            rows = store.search_terms(fb_terms, labels=[label], limit=2, allow_tri=allow_tri)
         except Exception:
             rows = []
         for _sid, ord_, body, _score in rows:
-            snip = build_snippet(body, terms[:12], AUTO_SNIPPET_BYTES, CODE_SNIPPET_BYTES)
+            snip = build_snippet(body, fb_terms, AUTO_SNIPPET_BYTES, CODE_SNIPPET_BYTES)
             snippets.append(f"[{label} #{ord_}] {snip}")
     if not snippets:
         return ""
@@ -260,7 +264,7 @@ def _externalize(tool_name: str, datastr: str, question: str, session: str, db_p
     )
     head_b = textutil.utf8_len(head) + n_prev + 1
     auto_budget = max(0, cap - head_b - textutil.utf8_len(footer) - 64)
-    auto = _auto_retrieval(store, question, label, auto_budget)
+    auto = _auto_retrieval(store, question, label, auto_budget, body_text=body_text)
     envelope = head + preview + "\n" + footer
     if auto:
         envelope = head + preview + "\n" + auto + footer
@@ -381,9 +385,9 @@ def resume_block(session: str | None = None, budget: int | None = None, db_path:
     C, engine, textutil, _bs, _Store = _mods()
     try:
         store = get_store(db_path)
-        s = store.stats()
-        has_journal = bool(store.journal_tail(session=session, limit=1)) if session else bool(s.get("journal_events"))
-        if not s.get("sources") and not has_journal:
+        has_sources = store.count_sources() > 0
+        has_journal = bool(store.journal_tail(session=session, limit=1))
+        if not has_sources and not has_journal:
             return ""
         total = budget or C.STATE_BUDGET
         hint_b = textutil.utf8_len(_RESUME_HINT) + 2
